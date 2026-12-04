@@ -26,3 +26,7 @@ Leave **Configure the installed package after installation completes** switched 
 ## Help
 
 Ask in the [community thread](https://community.hubitat.com/t/release-hubitat-automation-map/165524), use **More → Report a problem or give feedback** in the editor, or open an issue here. Report security problems privately, as [SECURITY.md](SECURITY.md) explains.
+
+## Licence
+
+HAI Engine is source-available, not open source. You may install and use it on your own Hubitat hubs and read its source; copying, redistributing or reusing it needs written permission. The full terms are in [LICENSE](LICENSE).

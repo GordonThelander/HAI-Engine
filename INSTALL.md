@@ -1,4 +1,4 @@
-# Installing HAI, version 1.0.0
+# Installing HAI, version 1.0.1
 
 HAI is a rule engine for Hubitat. This folder holds everything you need. You do not need
 Python, a command line or a copy of the source code: only a web browser and your hub's own pages.

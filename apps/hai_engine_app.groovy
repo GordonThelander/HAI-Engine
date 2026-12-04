@@ -719,7 +719,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.0'
+@Field static final String ENGINE_APP_VERSION = '1.0.1'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -3448,11 +3448,22 @@ uploadHubFile(AM_STATE_FILE, groovy.json.JsonOutput.toJson(doc).getBytes('UTF-8'
 state.runtimeAmStateKey = key
 state.runtimeAmStateHash = doc.contentHash
 state.remove('runtimeAmStateError')
+runtimeAnnounceAmState(doc.contentHash as String)
 } catch (Throwable e) {
 state.runtimeAmStateError = e.toString()
 log.warn "HAI Runtime: ${AM_STATE_FILE} not written: ${e}"
 }
 }
+void runtimeAnnounceAmState(String contentHash) {
+try {
+sendLocationEvent(name: AM_STATE_CHANGED_EVENT, isStateChange: true,
+value: groovy.json.JsonOutput.toJson([file: AM_STATE_FILE, contentHash: contentHash]),
+descriptionText: "HAI rules changed: ${AM_STATE_FILE} rewritten")
+} catch (Throwable e) {
+log.warn "HAI Runtime: could not tell Automation Map that ${AM_STATE_FILE} changed: ${e}"
+}
+}
+@Field static final String AM_STATE_CHANGED_EVENT = 'haiFeedChanged'
 void runtimeQueueAmState(Map pp) {
 try {
 if (runtimeAmStateKey(pp) != state.runtimeAmStateKey) runIn(2, 'haiWriteAmStateNow', [overwrite: true])
@@ -4915,7 +4926,7 @@ default: return 'then stop'
 }
 }()
 out << (a.timeoutSeconds == null
-? "${n}Wait ${what}, with no time limit. ${rRestart(a)}".toString()
+? "${n}Wait ${what}, never giving up. ${rRestart(a)}".toString()
 : "${n}Wait ${what}, giving up after ${rSeconds(a.timeoutSeconds)}, ${timeout}. ${rRestart(a)}".toString())
 }
 break
@@ -8560,4 +8571,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '4c5a447fa1112325'
+@Field static final String CHECKER_BUILD = '6ee00a25d1188bea'

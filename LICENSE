@@ -1,14 +1,13 @@
-HAI Engine - Preview Licence
+HAI Engine - Licence
 
 Copyright (c) 2026 Gordon Thelander. All rights reserved.
 
-You may download, install and use this preview on your own Hubitat hubs to test and evaluate it, and you may
-read and review its source for that purpose, including for security review.
+You may download, install and use HAI Engine on your own Hubitat hubs, and you may read and review its source
+code, including for security review.
 
-You may not copy, redistribute, publish, sublicense or sell this software or any part of it, or use it in
-another product, without written permission.
+You may not copy, redistribute, publish, sublicense or sell HAI Engine or any part of it, or reuse it in another
+product, without written permission.
 
 Feedback, bug reports and suggestions you send may be used freely to improve HAI, without obligation to you.
 
-This preview is provided "as is", without warranty of any kind. It is pre-release software: it may change, fail
-or behave unexpectedly. Use it at your own risk, and keep your existing automations until you trust it.
+HAI Engine is provided "as is", without warranty of any kind. Use it at your own risk.
