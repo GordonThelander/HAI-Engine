@@ -1632,19 +1632,20 @@ return [epoch: (state.haiMigrationEpoch ?: 0) as int, key: haiRuleKey()]
 @Field static final String MIGRATION_ROTATE_EVENT = 'haiMigrationRotate'
 Map haiShadowLights() {
 try {
-def m = haiMigrationChild()
-if (m == null) return null
+if (haiMigrationChild() == null) return null
 Map rules = (rtRegistry(runtimePlat()).rules ?: [:])
 Map live = [:]
-List gone = []
 Map migrated = haiMigratedIds()
-((Map) (m.haiShadowLights() ?: [:])).each { k, v ->
+((Map) (state.haiShadowLightsSeen ?: [:])).each { k, v ->
 Map e = rules.get(k as String)
-if (e != null && e.state != 'removed' && migrated.get(k as String) != 'switched') live.put(k, v) else gone << (k as String)
+if (e != null && e.state != 'removed' && migrated.get(k as String) != 'switched') live.put(k, v)
 }
-if (gone) m.haiShadowForget(gone)
 return live
 } catch (Exception e) { return null }
+}
+void haiShadowLightsPut(Map lights) {
+Map next = lights instanceof Map ? new LinkedHashMap(lights) : [:]
+if (state.haiShadowLightsSeen != next) state.haiShadowLightsSeen = next
 }
 def haiShadowRelight() { runIn(15, 'haiShadowRelightNow', [overwrite: true]) }
 def haiShadowRelightNow() {
