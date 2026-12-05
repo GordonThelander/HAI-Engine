@@ -6107,7 +6107,7 @@ if (sim.runaway) return true
 int fired = ((sim.fired ?: 0) as int) + 1
 sim.fired = fired
 if (sim.wallStart == null) sim.wallStart = new Date().getTime()
-boolean overTime = fired % 64 == 0 && new Date().getTime() - (sim.wallStart as long) > SIM_MAX_WALL_MS
+boolean overTime = (fired == 1 || fired % 16 == 0) && new Date().getTime() - (sim.wallStart as long) > SIM_MAX_WALL_MS
 if (fired > SIM_MAX_FIRED || overTime) {
 sim.runaway = [fired: fired, runs: ((Map) (sim.runs ?: [:])).size(), timedOut: overTime]
 return true
@@ -6200,6 +6200,7 @@ adjustHeatingSetpoint: 'heatingSetpoint', adjustCoolingSetpoint: 'coolingSetpoin
 level: 50, switch: 'off', status: 'stopped', mute: 'unmuted', heatingSetpoint: 20, coolingSetpoint: 24,
 ]
 Map simDryRun(Map doc, long at, String zone, Map hubInv = null) {
+long wallStart = new Date().getTime()
 Map refs = (doc?.refs ?: [:])
 List leaves = [], leafNeg = [], ifs = []
 long delay = 0L
@@ -6274,6 +6275,7 @@ default: return yes ? v : "not ${v}".toString()
 List trigs = ((List) (doc?.triggers ?: [])).findAll { it instanceof Map && ((Map) it).disabled != true }
 Closure run = { int t, boolean condsTrue, Set unread, boolean again ->
 Map sim = simNew(inv, at, zone)
+sim.wallStart = wallStart
 starts.each { Map x -> simSeed(sim, x.device as String, x.attribute as String, x.value, at - 60000L) }
 leaves.eachWithIndex { Map c, int i ->
 if (unread.contains(c)) return
@@ -7252,10 +7254,12 @@ return "a ${node.type} predicate cannot be forced automatically".toString()
 }
 List proposeScenarios(Map doc, Map inv, long now, String zone, Map sun = [:]) {
 List out = []
+long wallStart = new Date().getTime()
 ((List) (doc.triggers ?: [])).eachWithIndex { Object to, int ti ->
 Map t = to
 String description = renderTrigger(doc, t)
 Map sim = simNew(inv, now, zone)
+sim.wallStart = wallStart
 ((Map) (sun ?: [:])).each { k, v -> simSetSun(sim, k as String, ((Map) v).sunrise as String, ((Map) v).sunset as String) }
 List seedGaps = pSeedFromInventory(sim, inv)
 Map loaded = simLoad(sim, doc)
@@ -8392,7 +8396,9 @@ row
 }.sort { a, b -> (a.name as String).toLowerCase() <=> (b.name as String).toLowerCase() }
 }
 Map editorValues(Map inv) {
-return [devices: editorDevices(inv), variables: edVariableRows(inv), currentMode: inv?.currentMode]
+Map out = [devices: editorDevices(inv), variables: edVariableRows(inv), currentMode: inv?.currentMode]
+if (inv?.ruleVariables instanceof Map) out.ruleVariables = inv.ruleVariables
+return out
 }
 String edSay(Closure c) {
 try {
@@ -8592,10 +8598,17 @@ pSeedFromInventory(sim, inv ?: invNew())
 if (v instanceof Map && ((Map) v).value != null) ((Map) sim.variables).put(k as String, [value: ((Map) v).value])
 }
 Map refs = (rule.refs ?: [:])
+boolean ownReported = false
+Map own = inv?.ruleVariables instanceof Map ? inv.ruleVariables : null
+if (own != null && own.ruleId == rule.id && own.values instanceof Map) {
+ownReported = true
+((Map) own.values).each { k, v -> ((Map) sim.variables).put(coreVarId(rule.id, k as String), [value: v]) }
+}
 Closure leaf = { Map node ->
 String t = node.type as String
 if (t == 'boolean') return LOGIC_UNKNOWN
-if (t == 'variable' && ((Map) refs.get(node.ref))?.scope != 'hub') return LOGIC_UNKNOWN
+Map vref = t == 'variable' ? refs.get(node.ref) : null
+if (t == 'variable' && vref?.scope != 'hub' && !ownReported) return LOGIC_UNKNOWN
 if (t in ['triggeredBy', 'waitOutcome']) return LOGIC_UNKNOWN
 try { return ((List) coreLeaf(sim, rule, node, false, null))[0] as String }
 catch (Exception e) { return LOGIC_UNKNOWN }
@@ -8692,7 +8705,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '6ee00a25d1188bea'
+@Field static final String CHECKER_BUILD = '940ec5f9d797d9f9'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
@@ -8746,13 +8759,18 @@ Map args = (req.args ?: [:])
 Map inv = req.inv
 switch (req.name as String) {
 case 'hai_describe':
-return [guide: authorSystem(), commands: CATALOGUE.keySet().sort(),
-context: authorContext(inv, args.request instanceof String ? (String) args.request : '')]
+Map ctx = authorContext(inv, args.request instanceof String ? (String) args.request : '')
+Object cap = args.maxDevices
+if (cap instanceof Number && (cap as int) >= 0 && (cap as int) < ((List) ctx.devices).size()) {
+ctx.devices = ((List) ctx.devices).take(cap as int)
+ctx.devicesShown = ((List) ctx.devices).size()
+}
+return [guide: authorSystem().replace(AUTHOR_TOOL_NAME, 'hai_propose_rule'), commands: CATALOGUE.keySet().sort(), context: ctx]
 case 'hai_render_rule':
 Map v = validateRule((Map) args.rule, inv)
 return [rendering: renderRule((Map) args.rule), findings: v.findings, activatable: vActivatable(v)]
 case 'hai_propose_rule':
-return proposeEvaluate((Map) args.rule, args.requirements, inv, null, (req.opts ?: [:]))
+return proposeEvaluate((Map) args.rule, args.requirements, inv, req.active instanceof Map ? req.active : null, (req.opts ?: [:]))
 }
 return [checkerError: 'CHECKER_NO_SUCH_OP', message: "HAI Checker has no MCP tool called ${req.name}.".toString()]
 }
