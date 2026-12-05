@@ -1744,8 +1744,6 @@ vCheckDelay(r, a, path)
 return
 }
 if (a.timeoutSeconds == null) {
-vWarn(r, 'WAIT_NO_TIMEOUT', "${path}.timeoutSeconds",
-'this wait has no time limit, so the run stays suspended until the thing happens or the rule is cancelled')
 if (a.onTimeout != null) {
 vWarn(r, 'SCHEMA_UNUSED', "${path}.onTimeout",
 'a wait with no timeout can never time out, so this has no effect')
@@ -2190,6 +2188,13 @@ vCollectRefKeys(r, doc, used)
 used.each { String key ->
 if (!refs.containsKey(key)) vBlock(r, 'REF_UNDECLARED', "refs.${key}".toString(), "this rule uses '${key}' but never declares it" + (vLooksRm(key) ? ". ${RM_REF_SHAPE}" : ''))
 }
+Set spoken = [] as Set
+vCollectTextNames(r, doc, spoken)
+if (!spoken.isEmpty()) {
+refs.each { k, v ->
+if (v instanceof Map && ((Map) v).kind == 'variable' && spoken.contains(((Map) v).name)) used << k
+}
+}
 refs.keySet().each { Object key ->
 if (!used.contains(key)) vWarn(r, 'REF_UNUSED', "refs.${key}", "'${key}' is declared but never used")
 }
@@ -2624,18 +2629,34 @@ vWarn(r, 'CONDITION_EMPTY', path, n.type == 'all'
 }
 void vCheckBehaviour(Map r, Map doc) {
 if (!vTick(r)) return
-Set triggerOn = [] as Set
+Map triggerOn = [:]
 ((List) (doc.triggers ?: [])).each { Object t ->
 if (!(t instanceof Map)) return
 Map trig = t
-if (trig.ref && trig.attribute) triggerOn << "${trig.ref}:${trig.attribute}".toString()
+if (!trig.attribute) return
+List trefs = (trig.ref != null ? [trig.ref] : []) + (trig.refs instanceof List ? trig.refs : [])
+boolean exact = trig.value != null && (trig.op == null || trig.op in ['is', 'equals', 'changesTo'])
+trefs.each { Object k ->
+String key = "${k}:${trig.attribute}".toString()
+if (!exact || (triggerOn.containsKey(key) && triggerOn.get(key) == null)) { triggerOn.put(key, null); return }
+Set vals = (Set) (triggerOn.get(key) ?: ([] as Set))
+vals << "${trig.value}".toString()
+triggerOn.put(key, vals)
+}
 }
 vWalkActions(r, doc) { Map a, String path ->
 if (a.type != 'command' || !(a.command instanceof String)) return
 Map op = schemaOperation(a.command as String)
 if (op == null) return
+List keys = (a.ref != null ? [a.ref] : []) + (a.refs instanceof List ? a.refs : [])
 ((List) op.writes).each { String attr ->
-if (triggerOn.contains("${a.ref}:${attr}".toString())) {
+String writes = attr == 'switch' ? vSwitchEffect(a) : null
+if (keys.any { Object k ->
+String key = "${k}:${attr}".toString()
+if (!triggerOn.containsKey(key)) return false
+Set vals = (Set) triggerOn.get(key)
+return vals == null || writes == null || vals.contains(writes)
+}) {
 vWarn(r, 'BEHAVIOUR_SELF_RETRIGGER', path,
 "this action writes ${attr} on a device this rule also triggers on, so it can retrigger itself")
 }
@@ -2644,11 +2665,22 @@ vWarn(r, 'BEHAVIOUR_SELF_RETRIGGER', path,
 boolean repeats = false, stops = false
 vWalkActions(r, doc) { Map a, String path -> if (a.type == 'repeat') repeats = true; if (a.type == 'stopRepeat') stops = true }
 boolean waitsOut = (doc.rerunPolicy ?: 'restart') in ['ignore', 'queue']
+if (waitsOut) {
+vWalkActions(r, doc) { Map a, String path ->
+if (a.type == 'wait' && a.waitKind != 'delay' && a.timeoutSeconds == null) {
+vWarn(r, 'WAIT_NO_TIMEOUT', "${path}.timeoutSeconds".toString(),
+'this wait has no timeout, and this rule does not start a new run while one is waiting, so if this never happens the rule stops responding until it is stopped. Add a timeout to give up')
+}
+}
+}
 vWalkActions(r, doc) { Map a, String path ->
 if (a.type == 'stopRepeat' && !repeats) vWarn(r, 'REPEAT_NOTHING_TO_STOP', path, 'this rule has no repeat for this step to stop')
 if (a.type == 'repeat' && a.repeatKind == 'every' && a.times == null && (!stops || waitsOut)) {
+boolean capped = a.everySeconds == null || (a.everySeconds as long) < 60L
 vWarn(r, 'REPEAT_ENDLESS', path, (waitsOut ? 'a later run of this rule cannot start while this one repeats, so ' : '') +
-'nothing in this rule stops this repeat; it goes on until the rule is stopped or its timers are cancelled. Set a number of times, or add a Stop repeating step')
+'nothing in this rule stops this repeat; it goes on until ' +
+(capped ? "HAI stops it at ${LIMIT_REPEAT_PASSES} passes and fails the run, or until the rule is stopped or its timers are cancelled" : 'the rule is stopped or its timers are cancelled') +
+'. Set a number of times, or add a Stop repeating step')
 }
 }
 Set gradual = [] as Set
@@ -2680,6 +2712,20 @@ return v instanceof Number && ((Number) v).doubleValue() <= 0 ? 'off' : (v insta
 }
 return null
 }
+Map vOverlapsCertain(List outs) {
+if (outs.isEmpty()) return [:]
+Map out = [:]
+((Map) outs[0]).each { Object k, Object v ->
+String key = k as String
+if (key.endsWith('=') || key.endsWith('#')) return
+if (!outs.every { ((Map) it).containsKey(key) }) return
+out.put(key, v)
+List effects = outs.collect { ((Map) it).get(key + '=') }
+if (effects.every { it != null && it == effects[0] }) out.put(key + '=', effects[0])
+out.put(key + '#', outs.collect { (((Map) it).get(key + '#') ?: 1) as int }.max())
+}
+return out
+}
 Map vOverlaps(Map r, List actions, String base, Map before) {
 Map writers = new LinkedHashMap(before)
 boolean ended = false
@@ -2701,9 +2747,7 @@ List outs = []
 if (c instanceof Map && ((Map) c).then instanceof List) outs << vOverlaps(r, ((Map) c).then, "${path}.cases.${j}.then".toString(), writers)
 }
 outs << (a.otherwise instanceof List ? vOverlaps(r, a.otherwise, "${path}.otherwise".toString(), writers) : writers)
-Map merged = [:]
-outs.each { Map o -> o.each { k, v -> if (!merged.containsKey(k)) merged.put(k, v) } }
-writers = merged
+writers = vOverlapsCertain(outs)
 return
 }
 if (a.type == 'if') {
@@ -2717,25 +2761,39 @@ outs << vOverlaps(r, ((Map) e).then, "${path}.elseIf.${j}.then".toString(), writ
 }
 }
 outs << (a.otherwise instanceof List ? vOverlaps(r, a.otherwise, "${path}.otherwise".toString(), writers) : writers)
-Map merged = [:]
-outs.each { Map o -> o.each { k, v -> if (!merged.containsKey(k)) merged.put(k, v) } }
-writers = merged
+writers = vOverlapsCertain(outs)
 return
 }
 if (a.type != 'command' || !(a.command instanceof String)) return
 Map op = schemaOperation(a.command as String)
 if (op == null) return
-((List) op.writes).each { String attr ->
-String slot = "${a.ref}:${attr}".toString()
-String effect = attr == 'switch' ? vSwitchEffect(a) : null
-if (writers.containsKey(slot)) {
-if (effect == null || writers.get("${slot}=".toString()) != effect) {
-vWarn(r, 'BEHAVIOUR_OVERLAPPING_WRITE', path,
-"an earlier step in this rule already sets ${attr} on this device; this later one wins")
+List keys = (a.ref != null ? [a.ref] : []) + (a.refs instanceof List ? a.refs : [])
+if (op.shape in ['toggling', 'relative']) {
+((List) op.writes).each { String attr -> keys.each { Object key ->
+writers.remove("${key}:${attr}".toString()); writers.remove("${key}:${attr}=".toString()); writers.remove("${key}:${attr}#".toString())
+} }
+return
 }
+((List) op.writes).each { String attr ->
+String effect = attr == 'switch' ? vSwitchEffect(a) : null
+List hit = []
+keys.each { Object key ->
+String slot = "${key}:${attr}".toString()
+if (writers.containsKey(slot)) {
+boolean narrows = keys.size() < ((writers.get("${slot}#".toString()) ?: 1) as int)
+if (!narrows && (effect == null || writers.get("${slot}=".toString()) != effect)) hit << key
 } else {
 writers.put(slot, path)
+writers.put("${slot}#".toString(), keys.size())
 if (effect != null) writers.put("${slot}=".toString(), effect)
+}
+}
+if (!hit.isEmpty()) {
+String which = keys.size() == 1 ? 'on this device'
+: hit.size() == keys.size() ? 'on each of these devices'
+: "on ${hit.size()} of this step's ${keys.size()} devices".toString()
+vWarn(r, 'BEHAVIOUR_OVERLAPPING_WRITE', path,
+"an earlier step in this rule already sets ${attr} ${which}; this later one wins")
 }
 }
 }
@@ -2797,6 +2855,14 @@ else if (k != 'refs' && k != 'rules') vCollectRefKeys(r, v, out, skipDeviceEnabl
 return
 }
 if (node instanceof List) ((List) node).each { vCollectRefKeys(r, it, out, skipDeviceEnabled) }
+}
+void vCollectTextNames(Map r, Object node, Set out) {
+if (!vTick(r)) return
+if (node instanceof Map) { ((Map) node).values().each { vCollectTextNames(r, it, out) }; return }
+if (node instanceof List) { ((List) node).each { vCollectTextNames(r, it, out) }; return }
+if (!(node instanceof String) || !((String) node).contains('%')) return
+java.util.regex.Matcher m = ((String) node) =~ /%([^%\s][^%]{0,63})%/
+while (m.find()) out << m.group(1)
 }
 void vWalkActions(Map r, Map doc, Closure visit) {
 vWalkActionList(r, doc.actions, 'actions', visit)
@@ -6033,14 +6099,36 @@ void simAddTimer(Map sim, Map timer) {
 timer.seq = coreNextSeq(sim)
 ((List) sim.timers) << timer
 }
+@Field static final int SIM_MAX_FIRED = 20000
+@Field static final long SIM_MAX_WALL_MS = 3000L
+@Field static final int SIM_RETRIGGER_RUNS = 20
+boolean simOverBudget(Map sim) {
+if (sim.runaway) return true
+int fired = ((sim.fired ?: 0) as int) + 1
+sim.fired = fired
+if (sim.wallStart == null) sim.wallStart = new Date().getTime()
+boolean overTime = fired % 64 == 0 && new Date().getTime() - (sim.wallStart as long) > SIM_MAX_WALL_MS
+if (fired > SIM_MAX_FIRED || overTime) {
+sim.runaway = [fired: fired, runs: ((Map) (sim.runs ?: [:])).size(), timedOut: overTime]
+return true
+}
+return false
+}
+String simRunawayText(Map sim) {
+Map r = sim.runaway
+if (r == null) return null
+if ((r.runs as int) > SIM_RETRIGGER_RUNS) {
+return "the simulation was stopped after the rule had run ${r.runs} times: it keeps setting off its own trigger, so on the hub it would keep running itself".toString()
+}
+return 'the simulation was stopped because it was taking too long, so what the rule would do after that point is not shown'
+}
 void simAdvance(Map sim, long ms) {
 long until = (sim.clock as long) + ms
-int guard = 0
 while (true) {
 if (sim.halted) return
 List due = ((List) sim.timers).findAll { (it.at as long) <= until }
 if (due.isEmpty()) break
-if (++guard > 100000) throw new Exception('timer loop did not settle')
+if (simOverBudget(sim)) return
 Map next = due.min { a, b -> (a.at as long) <=> (b.at as long) ?: (a.seq as long) <=> (b.seq as long) }
 ((List) sim.timers).remove(next)
 if ((next.at as long) > (sim.clock as long)) sim.clock = next.at
@@ -6703,7 +6791,7 @@ default: return 'then stop'
 }
 }()
 out << (a.timeoutSeconds == null
-? "${n}Wait ${what}, with no time limit. ${rRestart(a)}".toString()
+? "${n}Wait ${what}, never giving up. ${rRestart(a)}".toString()
 : "${n}Wait ${what}, giving up after ${rSeconds(a.timeoutSeconds)}, ${timeout}. ${rRestart(a)}".toString())
 }
 break
@@ -7270,6 +7358,8 @@ gateNote = 'the conditions could not be checked from what the hub reports, so th
 gateNote = 'the conditions are not met right now, so the rule would do nothing at this moment'
 }
 List gaps = seedGaps + report.coverage.gaps
+String runaway = simRunawayText(sim)
+if (runaway) gaps = gaps + [runaway]
 String outcome = gaps.isEmpty() ? 'simulated' : 'incomplete'
 Map s = [
 trigger : ti,
@@ -7295,6 +7385,7 @@ partial : report.coverage.partial,
 ]
 if (gateNote) s.gateNote = gateNote
 if (!admitted && !gateNote) s.why = 'the trigger did not start a run under these inputs'
+if (runaway) s.why = runaway
 out << s
 }
 return out
@@ -8601,7 +8692,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '4c5a447fa1112325'
+@Field static final String CHECKER_BUILD = '6ee00a25d1188bea'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {

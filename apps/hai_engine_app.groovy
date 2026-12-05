@@ -719,7 +719,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.0'
+@Field static final String ENGINE_APP_VERSION = '1.0.1'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -1632,19 +1632,20 @@ return [epoch: (state.haiMigrationEpoch ?: 0) as int, key: haiRuleKey()]
 @Field static final String MIGRATION_ROTATE_EVENT = 'haiMigrationRotate'
 Map haiShadowLights() {
 try {
-def m = haiMigrationChild()
-if (m == null) return null
+if (haiMigrationChild() == null) return null
 Map rules = (rtRegistry(runtimePlat()).rules ?: [:])
 Map live = [:]
-List gone = []
 Map migrated = haiMigratedIds()
-((Map) (m.haiShadowLights() ?: [:])).each { k, v ->
+((Map) (state.haiShadowLightsSeen ?: [:])).each { k, v ->
 Map e = rules.get(k as String)
-if (e != null && e.state != 'removed' && migrated.get(k as String) != 'switched') live.put(k, v) else gone << (k as String)
+if (e != null && e.state != 'removed' && migrated.get(k as String) != 'switched') live.put(k, v)
 }
-if (gone) m.haiShadowForget(gone)
 return live
 } catch (Exception e) { return null }
+}
+void haiShadowLightsPut(Map lights) {
+Map next = lights instanceof Map ? new LinkedHashMap(lights) : [:]
+if (state.haiShadowLightsSeen != next) state.haiShadowLightsSeen = next
 }
 def haiShadowRelight() { runIn(15, 'haiShadowRelightNow', [overwrite: true]) }
 def haiShadowRelightNow() {
@@ -3448,11 +3449,22 @@ uploadHubFile(AM_STATE_FILE, groovy.json.JsonOutput.toJson(doc).getBytes('UTF-8'
 state.runtimeAmStateKey = key
 state.runtimeAmStateHash = doc.contentHash
 state.remove('runtimeAmStateError')
+runtimeAnnounceAmState(doc.contentHash as String)
 } catch (Throwable e) {
 state.runtimeAmStateError = e.toString()
 log.warn "HAI Runtime: ${AM_STATE_FILE} not written: ${e}"
 }
 }
+void runtimeAnnounceAmState(String contentHash) {
+try {
+sendLocationEvent(name: AM_STATE_CHANGED_EVENT, isStateChange: true,
+value: groovy.json.JsonOutput.toJson([file: AM_STATE_FILE, contentHash: contentHash]),
+descriptionText: "HAI rules changed: ${AM_STATE_FILE} rewritten")
+} catch (Throwable e) {
+log.warn "HAI Runtime: could not tell Automation Map that ${AM_STATE_FILE} changed: ${e}"
+}
+}
+@Field static final String AM_STATE_CHANGED_EVENT = 'haiFeedChanged'
 void runtimeQueueAmState(Map pp) {
 try {
 if (runtimeAmStateKey(pp) != state.runtimeAmStateKey) runIn(2, 'haiWriteAmStateNow', [overwrite: true])
@@ -4915,7 +4927,7 @@ default: return 'then stop'
 }
 }()
 out << (a.timeoutSeconds == null
-? "${n}Wait ${what}, with no time limit. ${rRestart(a)}".toString()
+? "${n}Wait ${what}, never giving up. ${rRestart(a)}".toString()
 : "${n}Wait ${what}, giving up after ${rSeconds(a.timeoutSeconds)}, ${timeout}. ${rRestart(a)}".toString())
 }
 break
@@ -5923,7 +5935,7 @@ out.remove('timing')
 return out
 }
 @Field static final String HELP_PAGE_FILE = 'hai-help.html'
-@Field static final String HELP_PAGE_SHA256 = 'e6b3770829ab815d57336bf635e25d5f30d1647d6c766adb507956a5eab4f3e2'
+@Field static final String HELP_PAGE_SHA256 = '9b3b93bbba931f878715fdaa5f9ab13a3f5a7d3f856ca271c4a39dfed85f399e'
 String editorHelpPage() {
 String key = 'help:' + HELP_PAGE_SHA256
 String kept = (String) EDITOR_FILE_CACHE.get(key)
@@ -8560,4 +8572,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '4c5a447fa1112325'
+@Field static final String CHECKER_BUILD = '6ee00a25d1188bea'

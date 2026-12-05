@@ -59,6 +59,7 @@ state.haiKey = h
 try { parent?.haiShadowRelight() } catch (Exception e) { log.warn "HAI Migration: the clones' lights were not asked for again (${e.message})" }
 }
 int want = (r?.epoch ?: 0) as int
+if (i == 0) migrationShadowHandOver()
 if (want <= ((state.accessEpoch ?: 0) as int)) return
 try { migrationRotateToken() } catch (Exception e) { log.warn "HAI Migration: kept its old address (${e.message})"; return }
 state.accessEpoch = want
@@ -136,6 +137,10 @@ keep.remove(d.rule as String)
 keep.put(d.rule as String, s)
 while (keep.size() > MIGRATION_SHADOW_KEEP) keep.remove(keep.keySet().iterator().next())
 state.shadow = keep
+migrationShadowHandOver()
+}
+void migrationShadowHandOver() {
+try { parent?.haiShadowLightsPut(haiShadowLights()) } catch (Exception e) { log.warn "HAI Migration: the clones' lights were not handed to HAI Engine (${e.message})" }
 }
 Map migrationShadowVerified(evt) {
 Map seen = MIGRATION_SIG_SEEN.get(app.id as String)
@@ -292,7 +297,7 @@ void haiShadowForget(List ids) {
 Map s = new LinkedHashMap((Map) (state.shadow ?: [:]))
 int before = s.size()
 ids.each { s.remove(it as String) }
-if (s.size() != before) state.shadow = s
+if (s.size() != before) { state.shadow = s; migrationShadowHandOver() }
 }
 def migrationMainPage() {
 migrationInit()
