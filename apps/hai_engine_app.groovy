@@ -5935,7 +5935,7 @@ out.remove('timing')
 return out
 }
 @Field static final String HELP_PAGE_FILE = 'hai-help.html'
-@Field static final String HELP_PAGE_SHA256 = 'e6b3770829ab815d57336bf635e25d5f30d1647d6c766adb507956a5eab4f3e2'
+@Field static final String HELP_PAGE_SHA256 = '9b3b93bbba931f878715fdaa5f9ab13a3f5a7d3f856ca271c4a39dfed85f399e'
 String editorHelpPage() {
 String key = 'help:' + HELP_PAGE_SHA256
 String kept = (String) EDITOR_FILE_CACHE.get(key)
