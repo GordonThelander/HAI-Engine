@@ -1161,6 +1161,7 @@ return rtWatchdogCall(rulePlat(), parentNow as long, allow, lastWatchdogAt, allo
 }
 Map haiRuntimeState() { return rtState(rulePlat()) }
 Map haiRecent() { return rtRecentView(rulePlat()) }
+Map haiVars() { return rtVarsView(rulePlat()) }
 Map haiResumeStaged() { return rtResumeStaged(rulePlat()) }
 Map haiCommitNow(String claimId) { return rtCommitDirect(rulePlat(), claimId) }
 Map haiDiscardStaged(String reason) { return rtDiscard(rulePlat(), reason) }
@@ -4845,7 +4846,7 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final String SHADOW_DONE_EVENT = 'haiShadowDone'
 @Field static final int SHADOW_RUNS = 20
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '7b5510a3ec1424c3'
+@Field static final String RT_CHILD_BUILD = '7c3973f1cf77df6b'
 @Field static final long RT_GRACE_MS = 30000L
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
@@ -6532,6 +6533,19 @@ return [ruleId: rt.ruleId, epoch: epoch, ruleHash: rt.activeHash, mark: rt.light
 paused: rec?.paused ?: false, disabled: rec?.disabled ?: false,
 doc: epoch == null ? null : docs.get(epoch.toString()), docs: docs,
 trace: rt.trace, ledger: wenc.ledger]
+}
+Map rtVarsView(Map plat) {
+Object loaded = rtCall(plat, 'loadState', null)
+if (!(loaded instanceof Map)) return null
+Map rt = loaded
+if (rt.ruleId == null) return null
+String suffix = "@${rt.ruleId}".toString()
+Map out = [:]
+((Map) (rt.vars ?: [:])).each { Object k, Object cell ->
+String key = k as String
+if (key.endsWith(suffix) && cell instanceof Map) out.put(key.substring(0, key.length() - suffix.length()), ((Map) cell).value)
+}
+return [ruleId: rt.ruleId, vars: out]
 }
 Map rtSummary(Map ctx) {
 Map rt = ctx.rt

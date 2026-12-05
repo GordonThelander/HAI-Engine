@@ -8921,10 +8921,7 @@ function readyLight(l) {
         datetime: 'datetime-local'
       }[ref.type] || 'text', 'starting value') : r.scope === 'hub' ? h('span', {
         class: 'muted'
-      }, 'kept by the hub') : String(r.value === undefined ? '' : r.value)), h('td', {}, r.scope !== 'hub' ? h('span', {
-        class: 'muted',
-        title: 'The hub does not report a rule\'s own variables to this page.'
-      }, 'not shown') : r.value === undefined || r.value === null || r.value === '' ? h('span', {
+      }, 'kept by the hub') : String(r.value === undefined ? '' : r.value)), h('td', {}, r.scope !== 'hub' ? ownNowCell(r, ref) : r.value === undefined || r.value === null || r.value === '' ? h('span', {
         class: 'muted'
       }, S.runtime ? 'not set' : 'press Current values to read') : String(r.value)), h('td', {}, own ? iconBtn('remove', 'Remove ' + (ref.name || 'this variable'), (function() {
         if (varInUse(r.key)) {
@@ -8946,6 +8943,29 @@ function readyLight(l) {
       onclick: addRuleVariable
     }, 'Add a variable for this rule')));
     return box;
+  }
+  function ownNowCell(r, ref) {
+    var rv = S.ruleVariables && isObj(doc) && S.ruleVariables.ruleId === doc.id ? S.ruleVariables.values : null;
+    if (!rv) return h('span', {
+      class: 'muted',
+      title: 'This rule is not on the hub, so it has no value yet.'
+    }, 'not on the hub');
+    var id = r.id || ref && ref.id;
+    var val = Object.prototype.hasOwnProperty.call(rv, id) ? rv[id] : id === 'rv:privateBoolean' ? true : ref && ref.initial !== undefined ? ref.initial : undefined;
+    var text = val === undefined || val === null || val === '' ? h('span', {
+      class: 'muted'
+    }, 'not set') : h('span', {}, String(val));
+    if (id !== 'rv:privateBoolean') return text;
+    var next = val === true || val === 'true' ? 'false' : 'true';
+    return h('span', {}, text, ' ', h('button', {
+      type: 'button',
+      class: 'btn small',
+      disabled: busy,
+      title: 'Sets this rule\'s Private Boolean to ' + next + ' on the hub. A rule that triggers on it may run.',
+      onclick: function() {
+        hubOp('setBoolean', doc.id, '', next);
+      }
+    }, 'Set to ' + next));
   }
   function varField(ref, key, type, placeholder) {
     var inp = h('input', {
@@ -14777,6 +14797,7 @@ function readyLight(l) {
     if (!v || !S) return false;
     var got = storeRows(v.devices || [], at || Date.now());
     if (Array.isArray(v.variables)) S.variables = v.variables;
+    S.ruleVariables = isObj(v.ruleVariables) ? v.ruleVariables : null;
     if (v.currentMode !== undefined) S.currentMode = v.currentMode;
     valuesChanged(got.ids, got.structural);
     return true;
@@ -16301,7 +16322,8 @@ function readyLight(l) {
     resume: 'Running again on the hub.',
     stop: 'Stopped on the hub. It will not run until you start it again.',
     start: 'Started again on the hub.',
-    remove: 'Deleted from the hub. Its app is gone; the rule is still here in the editor.'
+    remove: 'Deleted from the hub. Its app is gone; the rule is still here in the editor.',
+    setBoolean: 'Private Boolean set on the hub. A rule that triggers on it may run.'
   };
   var SUBMIT_WORDS = {
     SUBMIT_SIGNATURE: 'HAI did not recognise this editor. Open the editor again from the HAI Engine app page.',
@@ -16659,7 +16681,7 @@ function readyLight(l) {
           if (op === 'run') markRunPhase('poll');
           watching = null;
           setBusy(false);
-          if (op === 'runNow') refreshValues();
+          if (op === 'runNow' || op === 'setBoolean') refreshValues();
         } else if (elapsed >= 9e4) giveUp(); else watching = setTimeout(tick, watchDelay(elapsed));
       }), (function() {
         var elapsed = Date.now() - startedAt;
@@ -16901,14 +16923,16 @@ function readyLight(l) {
     }));
   }
   var opNote = '';
-  function hubOp(op, ruleId, note) {
+  function hubOp(op, ruleId, note, value) {
     if (busy) return;
     opNote = note || '';
     setBusy(true);
-    hubRequest({
+    var body = {
       op: op,
       ruleId: ruleId
-    }).then((function(res) {
+    };
+    if (value !== undefined) body.value = value;
+    hubRequest(body).then((function(res) {
       watchHub(ruleId, Number(res.sentAt), op);
     }), (function(err) {
       setBusy(false);

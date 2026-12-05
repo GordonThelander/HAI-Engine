@@ -719,7 +719,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.1'
+@Field static final String ENGINE_APP_VERSION = '1.0.2'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -1308,7 +1308,7 @@ void engineStoreOutcome(Map outcome) {
 Map b = checkerCall([op: 'bound', outcome: outcome])
 filedPut('engineOutcome', b.checkerError ? outcome : b.outcome)
 }
-Map engineRemember(Map proposal, Map rule = null, boolean needsFixing = false, Double costUsd = null) {
+Map engineRemember(Map proposal, Map rule = null, boolean needsFixing = false, Double costUsd = null, boolean sameRuleDraft = false) {
 List kept = (filed('proposals') ?: [])
 kept.removeAll { it.evidenceId == proposal.evidenceId }
 kept.add(0, [evidenceId: proposal.evidenceId, ruleHash: proposal.ruleHash, ready: proposal.ready, at: now(),
@@ -1327,6 +1327,12 @@ proposals: proposals, proposalRules: keptRules, outcome: filed('engineOutcome')]
 Map saved
 try {
 Map body = [name: rule.name ?: 'AI draft', proposalId: proposal.evidenceId, rule: rule]
+if (sameRuleDraft && rule?.id instanceof String) {
+List same = ((List) store.drafts).findAll { Object d -> d instanceof Map && ((Map) d).rule instanceof Map && ((Map) ((Map) d).rule).id == rule.id }
+Map ours = same.find { ((Map) it).proposalId != null }
+if (ours != null) { body.id = ours.id; body.name = ours.name }
+else if (!same.isEmpty()) body.name = "${rule.name ?: rule.id} (AI proposal)".toString()
+}
 if (needsFixing) body.needsFixing = true
 if (costUsd != null) body.aiDraftUsd = Math.round(costUsd * 10000d) / 10000d
 saved = editorSave(groovy.json.JsonOutput.toJson(body), store, now())
@@ -1471,7 +1477,8 @@ Map requestArg = [type: 'string', description: "The person's original request, w
 return [
 [name: 'hai_describe', title: 'Describe the rule format and devices',
 description: 'The hai.rule/1 authoring guide, the supported commands, and the selected devices, modes, hub variables and other rules on the hub.',
-inputSchema: [type: 'object', properties: [request: [type: 'string', description: 'Optional request text, used to put the most relevant devices first.']]],
+inputSchema: [type: 'object', properties: [request: [type: 'string', description: 'Optional request text, used to put the most relevant devices first.'],
+maxDevices: [type: 'integer', description: 'Optional: list at most this many devices, the most relevant first. All of them by default.']]],
 annotations: mcpReadOnly()],
 [name: 'hai_propose_rule', title: 'Check a drafted rule',
 description: "Validates a drafted rule against this hub, checks that the requirement citations are exact and cover every rule element, renders the hub's own plain-English read-back and simulates it. Returns evidence with an evidence id, which is not an approval. ${ENGINE_EFFECTS} A proposal summary is kept on the hub.".toString(),
@@ -1488,6 +1495,18 @@ inputSchema: [type: 'object', properties: [rule: ruleArg], required: ['rule']],
 annotations: mcpReadOnly()],
 ]
 }
+Map mcpHubDoc(Object ruleId) {
+try {
+if (!(ruleId instanceof String)) return null
+Map e = rtEntry(runtimePlat(), ruleId as String)
+if (e == null || e.state == 'removed' || runtimeChild(e.childId) == null) return null
+Map child = runtimeChildCall(e.childId, 'haiRuntimeState', [])
+return child?.doc instanceof Map ? child.doc : null
+} catch (Exception ex) {
+log.warn "HAI Engine MCP: the hub's version of ${ruleId} was not read (${ex.message})"
+return null
+}
+}
 Map mcpCall(String name, Map args) {
 if (args.rule != null) {
 Map strict = jsonParse(groovy.json.JsonOutput.toJson(args.rule))
@@ -1502,7 +1521,7 @@ Map inv = name == 'hai_describe' ? engineInventory()
 Map out
 switch (name) {
 case 'hai_get_rule':
-out = editorGetRule(args.ruleId, (filed('editorDrafts') ?: []), state.runtimeSummary)
+out = editorGetRule(args.ruleId, (filed('editorDrafts') ?: []), state.runtimeSummary, mcpHubDoc(args.ruleId))
 break
 case 'hai_describe':
 out = checkerCall([op: 'mcp', name: name, args: args, inv: inv])
@@ -1518,8 +1537,9 @@ out = [error: "request must be the person's original words"]
 break
 }
 out = checkerCall([op: 'mcp', name: name, args: args, inv: inv,
+active: name == 'hai_propose_rule' ? mcpHubDoc(((Map) args.rule).id) : null,
 opts: name == 'hai_propose_rule' ? engineOpts([request: args.request, source: 'mcp']) : null])
-if (name == 'hai_propose_rule' && !out.checkerError) engineRemember(out, args.rule)
+if (name == 'hai_propose_rule' && !out.checkerError) engineRemember(out, args.rule, false, null, true)
 break
 default:
 return [content: [[type: 'text', text: "Unknown tool: ${name.take(64)}".toString()]], isError: true]
@@ -2702,6 +2722,10 @@ if (held?.doc instanceof Map) ruleDoc = held.doc
 Collection<String> only = route in ['check', 'rule'] ? editorDocDeviceIds(ruleDoc) : null
 Map inv = route == 'state' ? engineInventory(null, null, false) :
 route in ['check', 'rule', 'export', 'import'] ? engineInventory(only, ruleDoc) : invNew()
+if (route in ['check', 'rule'] && ruleDoc != null) {
+Map own = haiRuleOwnVariables(ruleDoc)
+if (own != null) inv.ruleVariables = own
+}
 if (timeCheck) timing.inventoryMs = now() - inventoryStarted
 long optionsStarted = timeCheck ? now() : 0L
 Map options = route == 'runtime' ? [:] : engineOpts(route == 'rule' ? [withCheck: true] : [:])
@@ -3442,11 +3466,12 @@ void runtimeWriteAmState(Map pp) {
 try {
 String key = runtimeAmStateKey(pp)
 if (key == state.runtimeAmStateKey) return
-if (rtpCall(pp, 'overBudget', null) == true || ((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0) return
+if (rtpCall(pp, 'overBudget', null) == true || ((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0) { runtimeRetryAmState(); return }
 Map doc = runtimeAmStateDoc(pp)
-if (((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0) return
+if (((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0) { runtimeRetryAmState(); return }
 uploadHubFile(AM_STATE_FILE, groovy.json.JsonOutput.toJson(doc).getBytes('UTF-8'))
 state.runtimeAmStateKey = key
+state.remove('runtimeAmStateRetries')
 state.runtimeAmStateHash = doc.contentHash
 state.remove('runtimeAmStateError')
 runtimeAnnounceAmState(doc.contentHash as String)
@@ -3454,6 +3479,13 @@ runtimeAnnounceAmState(doc.contentHash as String)
 state.runtimeAmStateError = e.toString()
 log.warn "HAI Runtime: ${AM_STATE_FILE} not written: ${e}"
 }
+}
+void runtimeRetryAmState() {
+state.runtimeAmStateSkippedAt = now()
+int n = (state.runtimeAmStateRetries ?: 0) as int
+if (n >= 2) return
+state.runtimeAmStateRetries = n + 1
+runIn(30, 'haiWriteAmStateNow', [overwrite: true])
 }
 void runtimeAnnounceAmState(String contentHash) {
 try {
@@ -3717,6 +3749,21 @@ if (childId == null) return null
 def c = getChildAppById(childId.toString() as Long)
 return c ?: getChildApps()?.find { it.id.toString() == childId.toString() }
 }
+Map haiRuleOwnVariables(Map doc) {
+try {
+if (!(doc?.id instanceof String)) return null
+boolean uses = ((Map) (doc.refs ?: [:])).values().any { it instanceof Map && ((Map) it).kind == 'variable' && ((Map) it).scope == 'rule' }
+if (!uses) return null
+Map pp = runtimePlat()
+Map e = rtEntry(pp, doc.id as String)
+if (e == null || e.state == 'removed' || runtimeChild(e.childId) == null) return null
+Map view = runtimeChildCall(e.childId, 'haiVars', [])
+if (view?.vars instanceof Map) return [ruleId: doc.id, values: view.vars]
+} catch (Exception ex) {
+log.warn "HAI Engine editor: a rule's own variables were not read (${ex.message})"
+}
+return null
+}
 Object runtimeChildCall(Object childId, String method, List args) {
 def c = runtimeChild(childId)
 if (c == null) throw new Exception("no rule child ${childId}")
@@ -3733,6 +3780,7 @@ catch (Exception e) { if (!(e.message ?: '').contains('haiOverdue')) throw e }
 return c.haiOverdue(args[0], args[1], args[2])
 case 'haiRuntimeState': return c.haiRuntimeState()
 case 'haiRecent': return c.haiRecent()
+case 'haiVars': return c.haiVars()
 case 'haiShadowTell': return c.haiShadowTell()
 case 'haiResumeStaged': return c.haiResumeStaged()
 case 'haiCommitNow': return c.haiCommitNow(args[0] as String)
@@ -5327,7 +5375,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = 'a13aed3e0fb6043b9a7340f55ea718973532a3e446cbfa4a5032d80332037ee8'
+@Field static final String EDITOR_PAGE_SHA256 = 'fe0af26a49d392e96b03348bfd2688281e66cad6a7bfc42d9548995f94e30ef3'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = 'd24031d13143e19736db036db89e38ff3bf9c86a628f578a0666d89ad5f12f23'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -5684,6 +5732,7 @@ id = "d_${Long.toString(now, 36)}${Long.toString(next.draftSeq as long, 36)}".to
 Map draft = [id: id, name: name, savedAt: now, ruleHash: ruleHash, bytes: bytes, rule: rule]
 if (assessment != null) draft.assessment = assessment
 if (sourceRequest != null) draft.request = sourceRequest
+if (req.proposalId instanceof String) draft.proposalId = req.proposalId
 Map aiCost = prior?.aiCost instanceof Map ? new LinkedHashMap((Map) prior.aiCost) : [:]
 if (edCostOk(req.aiDraftUsd)) aiCost.drafted = (req.aiDraftUsd as double)
 if (edCostOk(req.aiAmendUsd)) aiCost.amended = (((aiCost.amended ?: 0d) as double) + (req.aiAmendUsd as double))
@@ -5706,24 +5755,29 @@ if (((List) (store?.drafts ?: [])).any { it instanceof Map && ((Map) it).rule in
 Map res = editorSave(JsonOutput.toJson([name: (rule.name ?: rule.id) as String, rule: rule]), store, now)
 return res.status == 200 ? res.store : null
 }
-Map editorGetRule(Object ruleId, List drafts, Map summary) {
+Map editorGetRule(Object ruleId, List drafts, Map summary, Map hubDoc = null) {
 if (!(ruleId instanceof String) || ((String) ruleId).isEmpty()) return [error: 'ruleId must be the id of a rule']
 Map hub = ((List) (summary?.rules ?: [])).find { it instanceof Map && ((Map) it).id == ruleId }
 Map draft = ((List) (drafts ?: [])).find { it instanceof Map && ((Map) it).rule instanceof Map && ((Map) ((Map) it).rule).id == ruleId }
-if (draft == null && hub == null) return [error: "there is no rule '${ruleId}' on the hub or in the editor".toString()]
-if (draft == null) return [error: "the hub runs '${ruleId}', but the editor keeps no copy of its definition (it was activated from the runtime page); its runtime page shows what it does".toString(),
-onHub: [state: hub.state, version: hub.version, paused: hub.paused]]
-Map out = [rule: draft.rule, rendering: renderRule((Map) draft.rule), draftName: draft.name, savedAt: draft.savedAt,
-howToChange: 'Propose a new version with the same id through hai_propose_rule. A person runs it on the hub from the editor.']
-if (hub != null) {
-boolean same = hub.ruleHash && draft.ruleHash && ((String) draft.ruleHash).startsWith(hub.ruleHash as String)
-out.onHub = [state: hub.state, version: hub.version, paused: hub.paused, sameAsThisCopy: same]
-if (!same) out.note = "The hub runs a different version from this copy: the copy was edited after it was sent, or sent from elsewhere."
-} else {
-out.onHub = null
-out.note = 'This rule is not on the hub; it is a draft in the editor.'
+String how = 'Propose a new version with the same id through hai_propose_rule. A person runs it on the hub from the editor.'
+if (hubDoc != null) {
+Map out = [rule: hubDoc, rendering: renderRule(hubDoc), isTheHubsVersion: true, howToChange: how]
+if (hub != null) out.onHub = [state: hub.state, version: hub.version, paused: hub.paused]
+if (draft != null) {
+String hubHash = null
+try { hubHash = jsonHash(hubDoc, SCHEMA_DEFAULTS) } catch (Exception e) { hubHash = null }
+if (hubHash == null || draft.ruleHash != hubHash) {
+out.draft = [rule: draft.rule, name: draft.name, savedAt: draft.savedAt]
+out.note = 'The editor also holds a draft of this rule that differs from what the hub runs; it is under draft. Amend the hub\'s version unless the person asks for the draft.'
+}
 }
 return out
+}
+if (draft == null && hub == null) return [error: "there is no rule '${ruleId}' on the hub or in the editor".toString()]
+if (draft == null) return [error: "the hub lists '${ruleId}', but its definition could not be read just now; try again".toString(),
+onHub: [state: hub.state, version: hub.version, paused: hub.paused]]
+return [rule: draft.rule, rendering: renderRule((Map) draft.rule), isTheHubsVersion: false, draftName: draft.name, savedAt: draft.savedAt,
+onHub: null, note: 'This rule is not on the hub; it is a draft in the editor.', howToChange: how]
 }
 Map editorDelete(Object raw, Map store) {
 Map read = editorReadBody(raw)
@@ -6049,7 +6103,7 @@ return [status: 202, body: body, payload: out.payload]
 }
 @Field static final String RT_ENGINE = 'HAI-1'
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '7b5510a3ec1424c3'
+@Field static final String RT_CHILD_BUILD = '7c3973f1cf77df6b'
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
 @Field static final long RT_CLAIM_MS = 600000L
@@ -8572,4 +8626,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '6ee00a25d1188bea'
+@Field static final String CHECKER_BUILD = '940ec5f9d797d9f9'
