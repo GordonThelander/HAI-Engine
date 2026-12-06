@@ -3568,6 +3568,19 @@ return rmTrigAtTime(ops, trig.index)
 if (cap == 'Rule paused') {
 return rmTrigRulePaused(ops, trig.index)
 }
+if (cap == 'Private Boolean') {
+return rmNo('RM_TRIG_UNMAPPED',
+('This rule starts when its Private Boolean changes. HAI keeps the Private Boolean and can test ' +
+'it in a condition, but has no trigger that fires when it changes, so the rule is not copied. ' +
+'Keep the rule in Rule Machine, or start it in HAI from whatever sets the Private Boolean.').toString(),
+trig.index)
+}
+if (cap == 'Days of Week Schedule') {
+return rmNo('RM_TRIG_UNMAPPED',
+('This is a Days of Week Schedule trigger. How Rule Machine stores its times and days has not been ' +
+'measured, so HAI does not guess them and the rule is not copied. HAI can build the same schedule: ' +
+'a time trigger limited to the days you choose.').toString(), trig.index)
+}
 List devs = (ops.devices instanceof List) ? ops.devices : []
 if (devs.isEmpty()) {
 return rmNo('RM_TRIG_DEVICE', "This ${cap} trigger names no devices.".toString(), trig.index)
@@ -4337,6 +4350,14 @@ return rmNo('RM_ACT_UNSUPPORTED',
 "HAI has no mapping for the action '${act.method ?: 'unnamed'}'.".toString(), act.index)
 }
 if (act.supported != true) {
+if ((act.method as String) == 'getSetVariable') {
+return rmNo('RM_ACT_UNSUPPORTED',
+('Automation Map could not read how this Set Variable is set up: it is usually a string operation ' +
+'such as Replace string, Remove string or Token (only Set string and Device attribute are ' +
+'decoded so far), so HAI cannot copy it. HAI\'s Set variable step has replace, remove, token, ' +
+'length, lower case and URL encode and decode: build this step in HAI with the matching ' +
+'operation, or keep the rule in Rule Machine.').toString(), act.index)
+}
 return rmNo('RM_ACT_UNSUPPORTED',
 ("Automation Map could not read how this '${act.method ?: 'unnamed'}' action is set up - it " +
 'is a form of the action it has not learned yet - so HAI cannot copy it. Build this step ' +
