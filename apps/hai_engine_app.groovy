@@ -423,7 +423,7 @@ devices: ['runtimeAllowDevices', 'haiAutoApproveNew'],
 powers: ['runtimeAllowSetMode', 'runtimeAllowHsm', 'runtimeAllowHubPower', 'runtimeWritableVariables'],
 stop: ['haiDeactivateTarget'],
 endpoints: ['haiEndpointOn', 'haiEndpointGet', 'haiEndpointCloud'],
-mcp: ['haiMcpOn', 'haiMcpCloud']]
+mcp: ['haiMcpOn', 'haiMcpControl', 'haiMcpCloud']]
 @Field static final Map HAI_PAGE_BUTTONS = [haiDeactivate: 'stop', engineClearSpendStop: 'ai', engineTestApiKey: 'ai',
 haiRotateAccess: 'access', haiDiagnostics: 'health']
 String haiPageOpenSection() {
@@ -626,12 +626,14 @@ pageHelp('mcp-done').each { paragraph it }
 } else {
 paragraph "<code>${getFullLocalApiServerUrl()}/mcp?access_token=${state.accessToken}&aud=${haiAudienceSecret('mcp')}</code>"
 pageHelp('mcp-on').each { paragraph it }
+input 'haiMcpControl', 'bool', title: 'Let the assistant put rules on the hub and start, stop, pause and run them', defaultValue: false, submitOnChange: true
+pageHelp(settings.haiMcpControl == true ? 'mcp-control-on' : 'mcp-control-off').each { paragraph it }
 input 'haiMcpCloud', 'bool', title: "Allow through Hubitat's cloud", defaultValue: false, submitOnChange: true
 if (settings.haiMcpCloud == true) {
 paragraph "<code>${getFullApiServerUrl()}/mcp?access_token=${state.accessToken}&aud=${haiAudienceSecret('mcp')}</code>"
 pageHelp('cloud-on').each { paragraph it }
 } else {
-pageHelp('cloud-off').each { paragraph it }
+pageHelp('mcp-cloud-off').each { paragraph it }
 }
 }
 }
@@ -719,7 +721,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.2'
+@Field static final String ENGINE_APP_VERSION = '1.0.3'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -1436,7 +1438,7 @@ return mcpRender(id, [
 protocolVersion: agreed,
 capabilities : [tools: [listChanged: false]],
 serverInfo : [name: 'hai-engine', version: ENGINE_APP_VERSION],
-instructions   : "Draft only. Use hai_describe to learn the rule format and the selected devices, draft a hai.rule/1 rule with a full requirement list, then call hai_propose_rule with the person's original request. The hub validates the rule, reads it back in plain English and simulates it. ${ENGINE_EFFECTS} Tool annotations describe behaviour; they are not access control.".toString(),
+instructions   : "HAI Engine on a Hubitat hub. For questions about the owner's rules start with hai_list_rules (small), then hai_get_rule for one rule, its read-back and its recent runs, or hai_rules_using for what uses a device, mode or variable. To draft: fetch hai_authoring_guide once, find devices with hai_list_devices, draft a hai.rule/1 rule with a full requirement list, then call hai_propose_rule with the person's original request; the hub validates it, reads it back in plain English, simulates it and keeps it as a draft for the owner. Checking never activates anything or commands a device.${settings.haiMcpControl == true ? ' The owner has also allowed hai_put_rule_on_hub (a checked rule, by its evidenceId), hai_run_rule and hai_set_rule_state; say what you will change before each.' : ' Putting a rule on the hub is done by the owner in the editor.'} Tool annotations describe behaviour; they are not access control.".toString(),
 ], null)
 case 'ping':
 return mcpRender(id, [:], null)
@@ -1474,26 +1476,63 @@ Map ruleArg = [type: 'object', description: 'A hai.rule/1 document.']
 Map reqArg = [type: 'array', description: 'Every requirement taken from the request, each with id, text, status (satisfied, unsupported or unresolved), where (exact document paths such as triggers.0 or actions.2) and note.',
 items: [type: 'object']]
 Map requestArg = [type: 'string', description: "The person's original request, word for word."]
-return [
-[name: 'hai_describe', title: 'Describe the rule format and devices',
-description: 'The hai.rule/1 authoring guide, the supported commands, and the selected devices, modes, hub variables and other rules on the hub.',
-inputSchema: [type: 'object', properties: [request: [type: 'string', description: 'Optional request text, used to put the most relevant devices first.'],
-maxDevices: [type: 'integer', description: 'Optional: list at most this many devices, the most relevant first. All of them by default.']]],
+Map ruleKey = [type: 'string', description: 'The rule, by its id (from hai_list_rules) or by its name or part of it.']
+List tools = [
+[name: 'hai_list_rules', title: 'List the rules on this hub',
+description: "Every HAI rule on the hub with its state (running, paused or stopped), when it last ran and any problem with that run. Filter by state or by part of the name. Small: use it first for any question about the owner's rules.",
+inputSchema: [type: 'object', properties: [state: [type: 'string', enum: ['running', 'paused', 'stopped'], description: 'Optional: only rules in this state.'],
+name: [type: 'string', description: 'Optional: only rules whose name contains this text.']]],
+annotations: mcpReadOnly()],
+[name: 'hai_get_rule', title: 'Read a rule on this hub',
+description: "One rule: its definition (hai.rule/1), the hub's plain-English read-back, its state, whether that definition is the version the hub runs, and its recent runs with why each acted or did not. Use the recent runs to answer why something did or did not happen. To change the rule, propose a new version with the same id.",
+inputSchema: [type: 'object', properties: [ruleId: ruleKey], required: ['ruleId']],
+annotations: mcpReadOnly()],
+[name: 'hai_rules_using', title: 'Find the rules that use something',
+description: 'The rules that use a device, mode, hub variable or other rule, by its name (or part of it) or id, and whether each uses it in a trigger, a condition or an action. Use it for questions such as which rules use the front door, or what happens when the mode changes.',
+inputSchema: [type: 'object', properties: [query: [type: 'string', description: 'The device, mode, variable or rule, by name or id.']], required: ['query']],
+annotations: mcpReadOnly()],
+[name: 'hai_list_devices', title: 'List the devices HAI may use',
+description: 'The devices the owner has approved for HAI, with id, name, room and commands. Filter by part of the name or room. Use it to find the right device before drafting a rule.',
+inputSchema: [type: 'object', properties: [name: [type: 'string', description: 'Optional: only devices whose name or room contains this text.'],
+max: [type: 'integer', description: 'Optional: at most this many (100 by default).']]],
+annotations: mcpReadOnly()],
+[name: 'hai_authoring_guide', title: 'The rule format',
+description: 'The hai.rule/1 authoring guide and the supported commands. Large: fetch it once per conversation, only when drafting or changing a rule.',
+inputSchema: [type: 'object', properties: [:]],
 annotations: mcpReadOnly()],
 [name: 'hai_propose_rule', title: 'Check a drafted rule',
-description: "Validates a drafted rule against this hub, checks that the requirement citations are exact and cover every rule element, renders the hub's own plain-English read-back and simulates it. Returns evidence with an evidence id, which is not an approval. ${ENGINE_EFFECTS} A proposal summary is kept on the hub.".toString(),
+description: "Validates a drafted rule against this hub, checks that the requirement citations are exact and cover every rule element, renders the hub's own plain-English read-back and simulates it. Returns evidence with an evidence id, which is not an approval. ${ENGINE_EFFECTS} The rule is kept as a draft in the editor for the owner to review.".toString(),
 inputSchema: [type: 'object', properties: [request: requestArg, rule: ruleArg, requirements: reqArg],
 required: ['request', 'rule', 'requirements']],
 annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false]],
-[name: 'hai_get_rule', title: 'Read a rule on this hub',
-description: "A rule's definition (hai.rule/1), read-back and state on the hub, and whether it is the version the hub runs. To change it, propose a new version with the same id.",
-inputSchema: [type: 'object', properties: [ruleId: [type: 'string', description: 'The id of the rule, as listed by hai_describe.']], required: ['ruleId']],
-annotations: mcpReadOnly()],
 [name: 'hai_render_rule', title: 'Read a rule back in plain English',
-description: "The hub's plain-English read-back of a rule, with its findings.",
+description: "The hub's plain-English read-back of a rule document, with its findings.",
 inputSchema: [type: 'object', properties: [rule: ruleArg], required: ['rule']],
 annotations: mcpReadOnly()],
+[name: 'hai_describe', title: 'Everything at once (replaced)',
+description: 'Replaced by hai_list_rules, hai_list_devices and hai_authoring_guide, which are far smaller; kept for older clients. Returns the guide, the commands and every approved device, mode, variable and rule name in one large answer.',
+inputSchema: [type: 'object', properties: [request: [type: 'string', description: 'Optional request text, used to put the most relevant devices first.'],
+maxDevices: [type: 'integer', description: 'Optional: list at most this many devices, the most relevant first. All of them by default.']]],
+annotations: mcpReadOnly()],
 ]
+if (settings.haiMcpControl == true) {
+tools << [name: 'hai_put_rule_on_hub', title: 'Put a checked rule on the hub',
+description: "Puts a rule on the hub exactly as the editor's Put on hub does: the same signed submission and the same activation review (approved devices, and the warnings for doors, locks, sirens and alarms). Only a rule that hai_propose_rule checked and found ready: pass that answer's evidenceId, and the rule exactly as checked goes on, not a copy you send again. A changed rule replaces the version the hub runs, keeping the old one for undo in the editor. Tell the owner what will go live before calling it.",
+inputSchema: [type: 'object', properties: [evidenceId: [type: 'string', description: 'The evidenceId hai_propose_rule returned for the checked rule.'],
+start: [type: 'string', enum: ['running', 'paused', 'stopped'], description: 'Optional: the state it arrives in. Without it, a new rule arrives as the editor puts it on, and a changed rule keeps its state.']],
+required: ['evidenceId']],
+annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false]]
+tools << [name: 'hai_run_rule', title: 'Run a rule now',
+description: "Runs one rule's actions once, now, as the editor's Run now does, to test it. Its conditions are not waited for. The answer includes the rule's recent runs after the run, to show what it did. Tell the owner what it will do first: a rule's actions command real devices.",
+inputSchema: [type: 'object', properties: [ruleId: ruleKey], required: ['ruleId']],
+annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false]]
+tools << [name: 'hai_set_rule_state', title: 'Start, stop or pause a rule',
+description: 'Sets one rule to running, paused or stopped, as the editor\'s Start, Pause and Stop do. Reads the state first and changes nothing when the rule is already there, then reads it again to confirm. Never edits, runs or deletes a rule and never sends a device command. Tell the owner what you are about to change before calling it.',
+inputSchema: [type: 'object', properties: [ruleId: ruleKey, state: [type: 'string', enum: ['running', 'paused', 'stopped'], description: 'The state to put the rule in.']],
+required: ['ruleId', 'state']],
+annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false]]
+}
+return tools
 }
 Map mcpHubDoc(Object ruleId) {
 try {
@@ -1519,9 +1558,44 @@ Map inv = name == 'hai_describe' ? engineInventory()
 : (name in ['hai_render_rule', 'hai_propose_rule'] && args.rule instanceof Map) ? engineInventory(editorDocDeviceIds(args.rule), args.rule)
 : null
 Map out
+List summaryRows = (((Map) (state.runtimeSummary ?: [:])).rules ?: [])
 switch (name) {
+case 'hai_list_rules':
+out = mcpRulesList(summaryRows, args.state, args.name, { long t -> mcpWhen(t) })
+break
 case 'hai_get_rule':
-out = editorGetRule(args.ruleId, (filed('editorDrafts') ?: []), state.runtimeSummary, mcpHubDoc(args.ruleId))
+Object key = args.ruleId
+Map found = mcpFindRule(summaryRows, key)
+if (found.row != null) key = ((Map) found.row).id
+else if (found.candidates) { out = found; break }
+out = editorGetRule(key, (filed('editorDrafts') ?: []), state.runtimeSummary, mcpHubDoc(key))
+if (!out.error && out.isTheHubsVersion == true) {
+Map line = runtimeRecentLine(key).line
+if (line != null) {
+out.recentRuns = line.recent ?: []
+if (line.lastRunAt != null) out.lastRun = mcpWhen(line.lastRunAt as long)
+if (line.lastRunProblem) out.lastRunProblem = line.lastRunProblem
+}
+}
+break
+case 'hai_rules_using':
+out = mcpRulesUsing(mcpRuleDocs(), args.query)
+if (!out.error && ((List) out.rules).isEmpty()) out.putAll(mcpUnusedThing(args.query as String))
+break
+case 'hai_list_devices':
+out = mcpDevicesList((Map) engineInventory().devices, args.name, args.max)
+break
+case 'hai_set_rule_state':
+out = mcpSetRuleState(summaryRows, args)
+break
+case 'hai_put_rule_on_hub':
+out = mcpPutOnHub(args)
+break
+case 'hai_run_rule':
+out = mcpRunRule(summaryRows, args)
+break
+case 'hai_authoring_guide':
+out = checkerCall([op: 'mcp', name: name, args: [:], inv: null])
 break
 case 'hai_describe':
 out = checkerCall([op: 'mcp', name: name, args: args, inv: inv])
@@ -1546,7 +1620,112 @@ return [content: [[type: 'text', text: "Unknown tool: ${name.take(64)}".toString
 }
 if (out.checkerError) out = [error: out.message as String]
 String text = groovy.json.JsonOutput.toJson(out)
-return [content: [[type: 'text', text: text]], structuredContent: out, isError: out.containsKey('error')]
+return [content: [[type: 'text', text: text]], isError: out.containsKey('error')]
+}
+String mcpWhen(long t) {
+try { return new Date(t).format('yyyy-MM-dd HH:mm', location.timeZone) } catch (Exception e) { return new Date(t).format('yyyy-MM-dd HH:mm') }
+}
+List mcpRuleDocs() {
+Map pp = runtimePlat()
+List paused = (state.runtimePaused ?: [])
+Map seen = (AM_STATE_DOCS.get(app.id.toString()) ?: [:])
+Map docs = new LinkedHashMap(seen)
+boolean added = false
+List out = ((Map) rtRegistry(pp).rules).values().findAll { it.state != 'removed' }.collect { e ->
+String k = "${e.childId}:${e.epoch}:${e.ruleHash}".toString()
+Object doc = docs.get(k)
+if (doc == null) { doc = runtimeRuleDoc(pp, e); if (doc != null) { docs.put(k, doc); added = true } }
+[id: e.ruleId, name: runtimeRuleName(e), state: e.state, paused: paused.contains(e.ruleId), doc: doc]
+}
+if (added) AM_STATE_DOCS.put(app.id.toString(), docs)
+return out
+}
+Map mcpControlOff() {
+return [error: "Putting rules on the hub, starting, stopping, pausing and running them is turned off for AI assistants. The owner can turn on 'Let the assistant put rules on the hub and start, stop, pause and run them' on the HAI Engine page."]
+}
+Map mcpPutOnHub(Map args) {
+if (settings.haiMcpControl != true) return mcpControlOff()
+if (!(args.evidenceId instanceof String) || !args.evidenceId) return [error: 'evidenceId must be the id hai_propose_rule returned']
+Map proposal = ((List) (filed('proposals') ?: [])).find { it instanceof Map && ((Map) it).evidenceId == args.evidenceId }
+Map kept = ((List) (filed('proposalRules') ?: [])).find { it instanceof Map && ((Map) it).evidenceId == args.evidenceId }
+if (proposal == null || !(kept?.rule instanceof Map)) return [error: "there is no checked rule with evidence ${args.evidenceId}; check it with hai_propose_rule first".toString()]
+if (proposal.ready != true) return [error: 'that check found the rule not ready; fix what it reported and check it again', evidenceId: args.evidenceId]
+String start = args.start instanceof String ? (String) args.start : null
+if (start != null && !(start in RT_ARRIVE_STATES)) return [error: 'start must be running, paused or stopped']
+Map rule = kept.rule
+Map body = [op: 'run', rule: rule]
+if (start != null) body.lifecycle = start
+Map out = editorSubmission(groovy.json.JsonOutput.toJson(body), haiSigningKey(), now(), haiEditorAddress())
+if (out.payload == null) return [error: (((Map) (out.body ?: [:])).message ?: 'the hub refused it') as String]
+Map keptDrafts = editorKeepSent(out.text as String, [drafts: filed('editorDrafts') ?: [], draftSeq: state.editorDraftSeq ?: 0], now(), rule)
+if (keptDrafts != null) { filedPut('editorDrafts', keptDrafts.drafts); state.editorDraftSeq = keptDrafts.draftSeq }
+Map handed = engineDispatchSubmission((Map) out.payload, [canonical: out.text as String, checked: null])
+Map last = (state.runtimeLastSubmit ?: [:])
+Map e = rtEntry(runtimePlat(), rule.id as String)
+log.info "HAI Engine MCP: an AI assistant put ${rule.name ?: rule.id} on the hub (evidence ${args.evidenceId}): ${handed?.code} ${last.notice ?: ''}"
+Map reply = [ruleId: rule.id, name: rule.name, accepted: handed?.ok == true]
+if (e != null) {
+reply.state = mcpStateWord(e.state, ((List) (state.runtimePaused ?: [])).contains(rule.id))
+if (handed?.ok == true) reply.result = "${rule.name ?: rule.id} is on the hub, ${reply.state}.".toString()
+}
+if (last.pending == true) reply.waiting = 'The hub is waiting for the owner to approve something before this rule can run; the editor says what.'
+if (handed?.ok != true) reply.error = (last.notice ?: handed?.notice ?: handed?.message ?: 'the hub did not put the rule on') as String
+return reply
+}
+Map mcpUnusedThing(String query) {
+String q = (query ?: '').trim().toLowerCase()
+String bare = q.replaceFirst(/^[a-z]+:/, '')
+List found = []
+try {
+((Map) (engineInventory().devices ?: [:])).values().each { Object o ->
+Map d = o
+String id = ((d.id ?: '') as String).toLowerCase()
+if (id == q || id.replaceFirst(/^[a-z]+:/, '') == bare || ((d.name ?: '') as String).toLowerCase().contains(q)) found << "device: ${d.name}".toString()
+}
+} catch (Exception ignored) { }
+try { location.modes.each { Object m -> if ((m.name as String).toLowerCase() == q) found << "mode: ${m.name}".toString() } } catch (Exception ignored) { }
+try { ((Map) (getAllGlobalVars() ?: [:])).keySet().each { Object k -> if ((k as String).toLowerCase() == q) found << "hub variable: ${k}".toString() } } catch (Exception ignored) { }
+if (found.isEmpty()) return [found: [], note: "Nothing on the hub that HAI may use is called '${query}': no approved device, mode or hub variable.".toString()]
+return [found: found.take(20), note: 'It exists, and no HAI rule uses it.']
+}
+Map mcpRunRule(List rows, Map args) {
+if (settings.haiMcpControl != true) return mcpControlOff()
+Map found = mcpFindRule(rows, args.ruleId)
+if (found.row == null) return found
+String id = ((Map) found.row).id as String
+Map pp = runtimePlat()
+Map e = rtEntry(pp, id)
+if (e == null || e.state != 'active') return [error: "'${found.row.name}' is not running on the hub, so it cannot be run; start it first".toString()]
+Map r = rtRuleOp(pp, id, 'runNow')
+runtimeAnnounce(pp, true, [id], false)
+log.info "HAI Engine MCP: an AI assistant ran ${found.row.name} (${id}) now: ${r?.ok ? 'done' : (r?.code ?: 'refused')}"
+if (r?.ok != true) return [error: (r?.message ?: r?.code ?: 'the hub refused to run it') as String, ruleId: id]
+Map out = [ruleId: id, name: found.row.name, ran: true]
+Map line = runtimeRecentLine(id).line
+if (line != null) out.recentRuns = line.recent ?: []
+return out
+}
+Map mcpSetRuleState(List rows, Map args) {
+if (settings.haiMcpControl != true) return mcpControlOff()
+String want = args.state instanceof String ? ((String) args.state).toLowerCase() : null
+if (!(want in ['running', 'paused', 'stopped'])) return [error: 'state must be running, paused or stopped']
+Map found = mcpFindRule(rows, args.ruleId)
+if (found.row == null) return found
+String id = ((Map) found.row).id as String
+Map pp = runtimePlat()
+Map e = rtEntry(pp, id)
+if (e == null || !(e.state in ['active', 'disabled'])) {
+return [error: "'${found.row.name}' is ${e?.state ?: 'not on the hub'}, so it cannot be started, stopped or paused; the owner finishes it in the editor".toString()]
+}
+String before = mcpStateWord(e.state, ((List) (state.runtimePaused ?: [])).contains(id))
+if (before == want) return [ruleId: id, name: found.row.name, state: before, changed: false]
+runtimeArriveLive(pp, id, want == 'running' ? 'active' : want)
+runtimeAnnounce(pp, true, [id], false)
+Map after = rtEntry(runtimePlat(), id)
+String got = mcpStateWord(after?.state, ((List) (state.runtimePaused ?: [])).contains(id))
+log.info "HAI Engine MCP: an AI assistant set ${found.row.name} (${id}) from ${before} to ${got}"
+if (got != want) return [error: "'${found.row.name}' was asked to be ${want} but reads ${got}".toString(), ruleId: id, before: before, state: got]
+return [ruleId: id, name: found.row.name, before: before, state: got, changed: true]
 }
 String haiAudienceSecret(String audience) {
 Map keys = (state.haiAudienceKeys ?: [:])
@@ -5375,7 +5554,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = 'fe0af26a49d392e96b03348bfd2688281e66cad6a7bfc42d9548995f94e30ef3'
+@Field static final String EDITOR_PAGE_SHA256 = 'eedfbca4318669343f64e0a5f77506c4ac4d357bed90ef2eb1c9e63049a89759'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = 'd24031d13143e19736db036db89e38ff3bf9c86a628f578a0666d89ad5f12f23'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -5989,7 +6168,7 @@ out.remove('timing')
 return out
 }
 @Field static final String HELP_PAGE_FILE = 'hai-help.html'
-@Field static final String HELP_PAGE_SHA256 = '9b3b93bbba931f878715fdaa5f9ab13a3f5a7d3f856ca271c4a39dfed85f399e'
+@Field static final String HELP_PAGE_SHA256 = 'a262874ab3fe707969d9b9fbcba538a3f24285f74bc477b307704e8051401710'
 String editorHelpPage() {
 String key = 'help:' + HELP_PAGE_SHA256
 String kept = (String) EDITOR_FILE_CACHE.get(key)
@@ -8172,6 +8351,85 @@ return (links ?: [:]).findAll { k, v -> live.contains(k as String) }
 Map tlSummaryCompose(List rules, long now) {
 return [v: 1, at: now, rules: rules, digest: jsonHash([rules: rules]).take(16)]
 }
+String mcpStateWord(Object state, Object paused) {
+if (state == 'disabled') return 'stopped'
+if (state == 'active') return paused == true ? 'paused' : 'running'
+return (state ?: 'unknown') as String
+}
+Map mcpRulesList(List rows, Object stateFilter, Object nameFilter, Closure when) {
+String want = stateFilter instanceof String && stateFilter ? ((String) stateFilter).toLowerCase() : null
+String part = nameFilter instanceof String && nameFilter ? ((String) nameFilter).toLowerCase() : null
+List all = ((List) (rows ?: [])).findAll { it instanceof Map && ((Map) it).state != 'removed' }.collect { Object o ->
+Map r = o
+Map line = [id: r.id, name: r.name, state: mcpStateWord(r.state, r.paused)]
+if (r.lastRunAt != null) line.lastRun = when.call(r.lastRunAt as long)
+if (r.lastRunProblem) line.lastRunProblem = r.lastRunProblem
+line
+}
+Map counts = [running: 0, paused: 0, stopped: 0]
+all.each { Map l -> if (counts.containsKey(l.state)) counts[l.state] = (counts[l.state] as int) + 1 }
+List shown = all.findAll { Map l -> (want == null || l.state == want) && (part == null || ((l.name ?: '') as String).toLowerCase().contains(part)) }
+.sort { Map l -> ((l.name ?: '') as String).toLowerCase() }
+return [total: all.size(), counts: counts, shown: shown.size(), rules: shown]
+}
+Map mcpFindRule(List rows, Object key) {
+if (!(key instanceof String) || !((String) key).trim()) return [error: 'name the rule by its id or its name']
+String k = ((String) key).trim()
+List live = ((List) (rows ?: [])).findAll { it instanceof Map && ((Map) it).state != 'removed' }
+Map byId = live.find { ((Map) it).id == k }
+if (byId != null) return [row: byId]
+List exact = live.findAll { (((Map) it).name ?: '').toString().equalsIgnoreCase(k) }
+List hits = exact ?: live.findAll { (((Map) it).name ?: '').toString().toLowerCase().contains(k.toLowerCase()) }
+if (hits.size() == 1) return [row: hits[0]]
+if (hits.isEmpty()) return [error: "no rule on the hub is called or contains '${k}'".toString()]
+return [error: "${hits.size()} rules match '${k}'; say which by id".toString(),
+candidates: hits.take(20).collect { Map r -> [id: r.id, name: r.name] }]
+}
+Map mcpRulesUsing(List rules, Object query) {
+if (!(query instanceof String) || !((String) query).trim()) return [error: 'say which device, mode, variable or rule']
+String q = ((String) query).trim().toLowerCase()
+String qBare = q.replaceFirst(/^[a-z]+:/, '')
+List out = []
+Set matched = new LinkedHashSet()
+((List) (rules ?: [])).each { Object o ->
+Map r = o
+Map doc = r.doc instanceof Map ? r.doc : null
+if (doc == null) return
+Map refs = doc.refs instanceof Map ? doc.refs : [:]
+List keys = []
+refs.each { Object k, Object v ->
+if (!(v instanceof Map)) return
+Map ref = v
+String id = ((ref.id ?: '') as String).toLowerCase()
+String name = ((ref.name ?: '') as String).toLowerCase()
+if (id == q || id.replaceFirst(/^[a-z]+:/, '') == qBare || (name && name.contains(q))) {
+keys << (k as String)
+matched << "${ref.kind ?: 'thing'}: ${ref.name ?: ref.id}".toString()
+}
+}
+List where = []
+['triggers', 'conditions', 'actions'].each { String part ->
+Object sec = doc.get(part)
+if (sec == null) return
+String text = groovy.json.JsonOutput.toJson(sec).toLowerCase()
+boolean hit = keys.any { String k -> text.contains("\"${k.toLowerCase()}\"") }
+if (!hit && keys.isEmpty() && text.contains("\"${q}\"")) { hit = true; matched << "mode or value: ${query}".toString() }
+if (hit) where << (part == 'triggers' ? 'trigger' : part == 'conditions' ? 'condition' : 'action')
+}
+if (!where.isEmpty()) out << [id: r.id, name: r.name, state: mcpStateWord(r.state, r.paused), usedIn: where]
+}
+return [query: query, matched: matched.toList(), rules: out.sort { ((it.name ?: '') as String).toLowerCase() }]
+}
+Map mcpDevicesList(Map devices, Object nameFilter, Object max) {
+String part = nameFilter instanceof String && nameFilter ? ((String) nameFilter).toLowerCase() : null
+int cap = max instanceof Number && (max as int) > 0 ? Math.min(max as int, 500) : 100
+List all = ((Map) (devices ?: [:])).values().findAll { it instanceof Map }.collect { Object o ->
+Map d = o
+[id: d.id, name: d.name, room: d.room, commands: ((d.commands ?: []) as List).collect { it as String }.sort()]
+}.findAll { Map d -> part == null || ((d.name ?: '') as String).toLowerCase().contains(part) || ((d.room ?: '') as String).toLowerCase().contains(part) }
+.sort { Map d -> ((d.name ?: '') as String).toLowerCase() }
+return [total: ((Map) (devices ?: [:])).size(), matching: all.size(), shown: Math.min(cap, all.size()), devices: all.take(cap)]
+}
 @Field static final String AM_CONTRACT = 'hai.am/1'
 @Field static final String AM_CAPS_FILE = 'hai-am-capabilities.json'
 @Field static final Map AM_EVIDENCE_MEANINGS = [
@@ -8626,4 +8884,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '940ec5f9d797d9f9'
+@Field static final String CHECKER_BUILD = '76f04fecafe14f9d'

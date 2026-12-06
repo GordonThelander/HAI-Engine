@@ -8705,7 +8705,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '940ec5f9d797d9f9'
+@Field static final String CHECKER_BUILD = '76f04fecafe14f9d'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
@@ -8766,6 +8766,8 @@ ctx.devices = ((List) ctx.devices).take(cap as int)
 ctx.devicesShown = ((List) ctx.devices).size()
 }
 return [guide: authorSystem().replace(AUTHOR_TOOL_NAME, 'hai_propose_rule'), commands: CATALOGUE.keySet().sort(), context: ctx]
+case 'hai_authoring_guide':
+return [guide: authorSystem().replace(AUTHOR_TOOL_NAME, 'hai_propose_rule'), commands: CATALOGUE.keySet().sort()]
 case 'hai_render_rule':
 Map v = validateRule((Map) args.rule, inv)
 return [rendering: renderRule((Map) args.rule), findings: v.findings, activatable: vActivatable(v)]
