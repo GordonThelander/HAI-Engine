@@ -143,7 +143,7 @@ Weather words read an OpenWeatherMap device. Hubitat has a built-in OpenWeatherM
 <!--/hai:everyday-weather-->
 
 <!--hai:mcp-->
-Connect an AI assistant, such as Claude Desktop, so you can describe a rule in a conversation and have it written for you. The assistant can see your approved devices and your rules, and send HAI a rule to check. HAI checks it, reads it back in plain English, and keeps it as a draft in the editor for you to review. The assistant can't turn a rule on or run one; only you can, in the editor.
+Connect an AI assistant, such as Claude Desktop, so you can describe a rule in a conversation and have it written for you. The assistant can see your rules, their state and recent runs, and your approved devices, and send HAI a rule to check. HAI checks it, reads it back in plain English, and keeps it as a draft in the editor for you to review. Only you put a rule on the hub, in the editor. The assistant can put a checked rule on the hub, and start, stop, pause or run rules, only if you turn that on below.
 <!--/hai:mcp-->
 
 <!--hai:mcp-off-->
@@ -155,14 +155,26 @@ Connect an AI assistant, such as Claude Desktop, so you can describe a rule in a
 <!--/hai:mcp-done-->
 
 <!--hai:mcp-on-->
-<small><b>Technical:</b> add this address as an MCP server (Streamable HTTP) in your AI client. It offers <code>hai_describe</code> (the rule format and your devices), <code>hai_propose_rule</code> (check, read back and simulate a draft), <code>hai_get_rule</code> and <code>hai_render_rule</code>. Works on your home network; through Hubitat's cloud only when you turn on Allow through Hubitat's cloud below. It uses your AI client's own account, not the API key above.</small>
+<small><b>Technical:</b> add this address as an MCP server (Streamable HTTP) in your AI client. It offers <code>hai_list_rules</code>, <code>hai_get_rule</code> (a rule, its read-back and recent runs), <code>hai_rules_using</code>, <code>hai_list_devices</code>, <code>hai_authoring_guide</code>, <code>hai_propose_rule</code> (check, read back and simulate a draft) and <code>hai_render_rule</code>. Works on your home network; through Hubitat's cloud only when you turn on Allow through Hubitat's cloud below. It uses your AI client's own account, not the API key above.</small>
 <!--/hai:mcp-on-->
+
+<!--hai:mcp-control-off-->
+<small><b>Off (recommended to start with).</b> The assistant can read your rules and draft new ones; you put them on the hub in the editor.</small>
+<!--/hai:mcp-control-off-->
+
+<!--hai:mcp-control-on-->
+<small><b>On.</b> The assistant can put a rule on the hub once HAI has checked it and found it ready (<code>hai_put_rule_on_hub</code>, with the same review as the editor's Put on hub), run a rule now to test it (<code>hai_run_rule</code>), and start, stop or pause a rule (<code>hai_set_rule_state</code>). It cannot delete a rule. Each change is written to the HAI Engine log, and a changed rule keeps its earlier version for undo in the editor.</small>
+<!--/hai:mcp-control-on-->
 
 <!--hai:cloud-off-->
 <b>Off (recommended).</b> A request through Hubitat's cloud (cloud.hubitat.com) is refused, so <b>this web address</b> works only on your home network.
 <!--p-->
 <b>This does not affect using HAI away from home.</b> The rule editor and the Migration page keep working through Hubitat Remote Access or a VPN with this switch off. It only decides whether something outside your home can start a rule by calling a web address.
 <!--/hai:cloud-off-->
+
+<!--hai:mcp-cloud-off-->
+<b>Off (recommended).</b> The AI assistant can connect only from your home network, for example Claude Desktop on your computer. Turn it on to use a phone app or an assistant outside your home; the cloud address then appears here.
+<!--/hai:mcp-cloud-off-->
 
 <!--hai:cloud-on-->
 <small>On: this cloud address works from anywhere on the internet, for anyone who has it. Treat it like a password, and turn this off when you no longer need it.</small>

@@ -16402,13 +16402,13 @@ function readyLight(l) {
         hubOp(r.paused ? 'resume' : 'pause', r.id);
       } : null
     }, active && r.paused ? 'Resume' : 'Pause'));
-    var deletable = r.state === 'disabled';
+    var deletable = r.state === 'disabled' || r.state === 'active';
     host.appendChild(h('button', {
       type: 'button',
       class: 'btn danger' + size,
       disabled: busy,
       'aria-disabled': deletable ? null : 'true',
-      title: deletable ? 'Delete this rule from the hub. Its app there is deleted; the rule stays in this editor.' : 'Stop the rule first, then you can delete it.',
+      title: deletable ? 'Delete this rule from the hub. Its app there is deleted; the rule stays in this editor.' : 'Stop this rule and delete it from the hub, after one confirm. The rule stays in this editor.',
       onclick: deletable ? function() {
         hubDelete(r);
       } : null
@@ -16790,7 +16790,9 @@ function readyLight(l) {
   function hubDelete(r) {
     if (busy) return;
     var name = r && r.name ? r.name : r.id;
+    var live = r && r.state === 'active';
     var warn = 'Delete "' + name + '" from the hub? Its app on the hub and its history there are deleted. The rule stays in this editor, so you can activate it on the hub again.';
+    if (live) warn += ' It is ' + (r.paused ? 'paused' : 'running') + ' now, so it is stopped first.';
     var box = h('div', {
       class: 'sheet-box',
       role: 'alertdialog',
@@ -16803,9 +16805,9 @@ function readyLight(l) {
       },
       onclick: function() {
         closeSheet();
-        hubOp('remove', r.id);
+        hubOp('remove', r.id, '', live ? 'stopFirst' : undefined);
       }
-    }, 'Delete'), h('button', {
+    }, live ? 'Stop and delete' : 'Delete'), h('button', {
       type: 'button',
       class: 'btn',
       onclick: closeSheet
@@ -19607,7 +19609,7 @@ function readyLight(l) {
         items.push([ 'Delete from hub', function() {
           closePop(false);
           hubDelete(lr);
-        }, true, lr.state !== 'disabled', lr.state === 'disabled' ? 'Delete this rule from the hub. Its app there is deleted; the rule stays in this editor.' : 'Stop the rule first, then you can delete it.' ]);
+        }, true, false, lr.state === 'disabled' ? 'Delete this rule from the hub. Its app there is deleted; the rule stays in this editor.' : 'Stop this rule and delete it from the hub, after one confirm. The rule stays in this editor.' ]);
       }
       body.appendChild(h('div', {
         class: 'menu',
@@ -20032,7 +20034,7 @@ function readyLight(l) {
       class: 'sheet-box ai-form'
     }, label, ta, note, h('div', {
       class: 'ai-actions'
-    }, go, h('button', {
+    }, go, aiMic(ta), h('button', {
       type: 'button',
       class: 'btn',
       onclick: function() {
@@ -20201,6 +20203,47 @@ function readyLight(l) {
     if (!b) return;
     b.hidden = true;
   }
+  function aiMic(ta) {
+    var Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Rec) return null;
+    var rec = null;
+    var btn = h('button', {
+      type: 'button',
+      class: 'btn',
+      title: 'Speak instead of typing',
+      'aria-pressed': 'false'
+    }, 'Speak');
+    btn.addEventListener('click', (function() {
+      if (rec) {
+        rec.stop();
+        return;
+      }
+      rec = new Rec;
+      rec.lang = navigator.language || 'en-AU';
+      rec.interimResults = false;
+      rec.continuous = true;
+      var before = ta.value.replace(/\s+$/, '');
+      rec.onresult = function(ev) {
+        var said = '';
+        for (var i = 0; i < ev.results.length; i++) said += ev.results[i][0].transcript;
+        ta.value = (before ? before + ' ' : '') + said.trim();
+      };
+      rec.onerror = function(ev) {
+        var insecure = location.protocol === 'http:' && !/^(localhost|127\.)/.test(location.hostname);
+        toast(ev.error === 'not-allowed' || ev.error === 'service-not-allowed' ? insecure ? 'The browser allows the microphone only on https pages. Open the editor through Hubitat Remote Access, or use your computer\'s dictation (Windows key + H).' : 'The browser was not allowed to use the microphone.' : 'Speech was not heard: ' + ev.error, true);
+      };
+      rec.onend = function() {
+        rec = null;
+        btn.textContent = 'Speak';
+        btn.setAttribute('aria-pressed', 'false');
+        ta.focus();
+      };
+      rec.start();
+      btn.textContent = 'Stop listening';
+      btn.setAttribute('aria-pressed', 'true');
+    }));
+    return btn;
+  }
   function aiAsk() {
     var label = h('label', {
       class: 'sr-only',
@@ -20224,7 +20267,7 @@ function readyLight(l) {
       class: 'sheet-box ai-form'
     }, label, ta, note, h('div', {
       class: 'ai-actions'
-    }, go, h('button', {
+    }, go, aiMic(ta), h('button', {
       type: 'button',
       class: 'btn',
       onclick: function() {
