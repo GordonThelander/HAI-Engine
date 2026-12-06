@@ -5490,7 +5490,7 @@ function readyLight(l) {
     unlock: 'Unlock',
     open: 'Open',
     close: 'Close',
-    siren: 'Sound',
+    siren: 'Sound the siren on',
     strobe: 'Strobe',
     both: 'Sound and strobe',
     alarmOff: 'Silence',
@@ -9901,7 +9901,7 @@ function readyLight(l) {
     unlock: 'Unlock %d',
     open: 'Open %d',
     close: 'Close %d',
-    siren: 'Sound %d',
+    siren: 'Sound the siren on %d',
     strobe: 'Strobe %d',
     both: 'Sound and strobe %d',
     alarmOff: 'Silence %d',
@@ -16322,7 +16322,7 @@ function readyLight(l) {
     resume: 'Running again on the hub.',
     stop: 'Stopped on the hub. It will not run until you start it again.',
     start: 'Started again on the hub.',
-    remove: 'Deleted from the hub. Its app is gone; the rule is still here in the editor.',
+    remove: 'Deleted from the hub.',
     setBoolean: 'Private Boolean set on the hub. A rule that triggers on it may run.'
   };
   var SUBMIT_WORDS = {
@@ -16682,6 +16682,7 @@ function readyLight(l) {
           watching = null;
           setBusy(false);
           if (op === 'runNow' || op === 'setBoolean') refreshValues();
+          if (op === 'remove' && ls && ls.ok && isObj(doc) && doc.id === ruleId) load(newRule(), 'new', null, '', null);
         } else if (elapsed >= 9e4) giveUp(); else watching = setTimeout(tick, watchDelay(elapsed));
       }), (function() {
         var elapsed = Date.now() - startedAt;
@@ -16791,7 +16792,7 @@ function readyLight(l) {
     if (busy) return;
     var name = r && r.name ? r.name : r.id;
     var live = r && r.state === 'active';
-    var warn = 'Delete "' + name + '" from the hub? Its app on the hub and its history there are deleted. The rule stays in this editor, so you can activate it on the hub again.';
+    var warn = 'Delete "' + name + '" from the hub? Its app on the hub and its history there are deleted. Its last saved copy stays under Drafts, so you can put it back on the hub.';
     if (live) warn += ' It is ' + (r.paused ? 'paused' : 'running') + ' now, so it is stopped first.';
     var box = h('div', {
       class: 'sheet-box',
@@ -16805,6 +16806,7 @@ function readyLight(l) {
       },
       onclick: function() {
         closeSheet();
+        toast('Deleting from the hub. This takes a few seconds while the hub removes the rule\'s app.');
         hubOp('remove', r.id, '', live ? 'stopFirst' : undefined);
       }
     }, live ? 'Stop and delete' : 'Delete'), h('button', {

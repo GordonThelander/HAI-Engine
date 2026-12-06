@@ -3508,12 +3508,14 @@ Map rec = r
 if (rec.disabled) return
 Map doc = rec.doc
 String before = null
+Map beforeSeen = [:]
 ((List) (doc.triggers ?: [])).eachWithIndex { Object t, int ti ->
 Map trig = t
 if (coreTriggerMatches(w, rec, trig, ti, adm)) {
-if (doc.requiredExpression != null && before == null) before = coreRequired(w, rec, adm)
+if (doc.requiredExpression != null && before == null) before = coreRequired(w, rec, adm, beforeSeen)
 Map cause = [kind: trig.kind, trigger: ti, seq: adm.seq]
 if (before != null) cause.required = before
+if (before != null && before != LOGIC_TRUE) cause.requiredLeaf = coreFailingLeaf((List) beforeSeen.trace)
 coreConsider(w, rec, coreEventSaid(event, cause), ((event.depth ?: 0) as int))
 }
 }
@@ -3607,13 +3609,26 @@ return rec.paused ? 'paused' : 'disabled'
 }
 Map doc = rec.doc
 if (doc.requiredExpression != null && cause.kind != 'manual') {
-String req = (cause.remove('required') ?: coreRequired(w, rec, null)) as String
-if (req != LOGIC_TRUE) { coreLog(w, 'notAdmitted', [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]); return 'requiredExpression' }
+Map reqSeen = [:]
+Object reqLeaf = cause.remove('requiredLeaf')
+String req = (cause.remove('required') ?: coreRequired(w, rec, null, reqSeen)) as String
+if (req != LOGIC_TRUE) {
+if (reqLeaf == null) reqLeaf = coreFailingLeaf((List) reqSeen.trace)
+Map entry = [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]
+if (reqLeaf != null) entry.leaf = reqLeaf
+coreLog(w, 'notAdmitted', entry); return 'requiredExpression'
+}
 }
 Map ct = cause.trigger != null && cause.kind != 'manual' ? ((List) (doc.triggers ?: []))[cause.trigger as int] : null
 if (ct?.condition != null) {
-String cv = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeaf(w, doc, node, false, cause) }.value as String
-if (cv != LOGIC_TRUE) { coreLog(w, 'notAdmitted', [rule: rec.id, why: 'triggerCondition', value: cv, cause: cause.kind]); return 'triggerCondition' }
+Map ctOut = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeaf(w, doc, node, false, cause) }
+String cv = ctOut.value as String
+if (cv != LOGIC_TRUE) {
+Map entry = [rule: rec.id, why: 'triggerCondition', value: cv, cause: cause.kind]
+Map leaf = coreFailingLeaf((List) ctOut.trace)
+if (leaf != null) entry.leaf = leaf
+coreLog(w, 'notAdmitted', entry); return 'triggerCondition'
+}
 }
 if ((doc.conditionTiming ?: 'atTrigger') == 'atTrigger') {
 String gate = coreGate(w, rec, false, cause)
@@ -3648,13 +3663,22 @@ coreLog(w, 'parallelLimit', [rule: rec.id, limit: limit]); return 'parallelLimit
 coreStartRun(w, rec, cause, depth)
 return null
 }
-String coreRequired(Map w, Map rec, Map adm) {
+String coreRequired(Map w, Map rec, Map adm, Map seen = null) {
 Map doc = rec.doc
 Map ev = adm?.event
 if (ev?.kind == 'attribute' && adm.previous != null) w.hypothetical = [device: ev.device, attribute: ev.attribute, cell: adm.previous]
 try {
-return logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeaf(w, doc, node, false, null) }.value as String
+Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeaf(w, doc, node, false, null) }
+if (seen != null) seen.trace = out.trace
+return out.value as String
 } finally { w.remove('hypothetical') }
+}
+Map coreFailingLeaf(List trace) {
+Map hit = (trace ?: []).find { Object o -> o instanceof Map && (((Map) o).value == LOGIC_FALSE || ((Map) o).value == LOGIC_UNKNOWN) }
+if (hit == null) return null
+Map out = [path: hit.path, type: hit.type, value: hit.value]
+if (hit.saw != null) out.saw = hit.saw
+return out
 }
 boolean coreRequiredLapsed(Map w, Map rec) {
 Map doc = rec.doc
@@ -6352,9 +6376,13 @@ doc?.rerunPolicy == 'parallel' ? 'Same as Rule Machine: each trigger runs the st
 : 'Rule Machine runs the steps once per trigger, so the steps after the delay would happen twice there; this copy starts again and does them once. This is where the copy behaves differently from Rule Machine, on purpose.')
 if (ifs) {
 Set blind = leaves.findAll { Map c -> ifs[0].toString().contains(c.toString()) } as Set
+Map if0 = ifs[0]
+boolean hasElse = if0.otherwise instanceof List && !((List) if0.otherwise).isEmpty()
+boolean hasElseIf = if0.elseIf instanceof List && !((List) if0.elseIf).isEmpty()
+String rmDoes = hasElseIf ? 'moves on to the ELSE-IF' : hasElse ? 'runs the ELSE' : "skips the IF's steps"
 add("When ${says(first)} and an IF cannot read its device".toString(), run(0, true, blind, false),
-((Map) ifs[0]).ifUnknown == 'otherwise' || doc?.ifUnknown == 'otherwise' ? 'Same as Rule Machine, which runs the ELSE.'
-: 'Rule Machine runs the ELSE here; this copy stops instead. This is where the copy behaves differently from Rule Machine, on purpose.')
+if0.ifUnknown == 'otherwise' || doc?.ifUnknown == 'otherwise' ? "Same as Rule Machine, which ${rmDoes}.".toString()
+: "Rule Machine ${rmDoes} here; this copy stops instead. This is where the copy behaves differently from Rule Machine, on purpose.".toString())
 }
 }
 Closure said = { Map x -> "${name(x.device as String)} ${x.attribute} ${x.value}".toString() }
@@ -8705,7 +8733,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '76f04fecafe14f9d'
+@Field static final String CHECKER_BUILD = '6e483aefbb9b2e37'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
