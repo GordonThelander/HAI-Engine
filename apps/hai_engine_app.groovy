@@ -27,6 +27,16 @@ oauth: true
 )
 preferences {
 page(name: 'haiMainPage')
+page(name: 'haiDevicesPage')
+page(name: 'haiPowersPage')
+page(name: 'haiStopPage')
+page(name: 'haiAiPage')
+page(name: 'haiEndpointsPage')
+page(name: 'haiMcpPage')
+page(name: 'haiEverydayPage')
+page(name: 'haiAccessPage')
+page(name: 'haiHealthPage')
+page(name: 'haiOverviewPage')
 }
 mappings {
 path('/automation-map') { action: [GET: 'automationMapGet'] }
@@ -120,10 +130,14 @@ List declined = ((List) (state.haiDeclined ?: [])).collect { it as String }
 List added = all.collect { it as String }.findAll { !have.contains(it) && !declined.contains(it) }
 if (added) {
 app.updateSetting('runtimeAllowDevices', [type: 'capability', value: have + added])
-if (state.haiAllowSeen instanceof List) state.haiAllowSeen = ((List) state.haiAllowSeen) + added
+Object seen = runtimeColdGet('haiAllowSeen')
+if (seen instanceof List) runtimeColdPut('haiAllowSeen', ((List) seen) + added)
 haiInfo "HAI Engine: ${added.size()} new device${added.size() == 1 ? '' : 's'} on the hub ${added.size() == 1 ? 'is' : 'are'} now approved (${added.take(10).join(', ')}${added.size() > 10 ? ', ...' : ''})"
 }
 return [ok: true, added: added]
+}
+def haiApproveNewDevicesSoon() {
+try { haiApproveNewDevices(true) } catch (Exception e) { log.warn "HAI Engine: new devices not checked: ${e.message}" }
 }
 List haiOtherEngines() {
 List out = []
@@ -225,7 +239,8 @@ return null
 }
 void haiNoteDeclined() {
 List chosen = ((settings.runtimeAllowDevices ?: []) as List).findAll { it != null }.collect { it.id.toString() }
-List before = state.haiAllowSeen instanceof List ? state.haiAllowSeen : null
+Object seen = runtimeColdGet('haiAllowSeen')
+List before = seen instanceof List ? new ArrayList((List) seen) : null
 List declined = new ArrayList((List) (state.haiDeclined ?: []))
 boolean moved = false
 if (before != null) {
@@ -233,7 +248,7 @@ before.findAll { !chosen.contains(it) }.each { if (!declined.contains(it)) { dec
 }
 if (declined.removeAll { chosen.contains(it) }) moved = true
 if (moved) state.haiDeclined = declined.size() > 500 ? declined.subList(declined.size() - 500, declined.size()) : declined
-if (before == null || before.sort(false) != chosen.sort(false)) state.haiAllowSeen = chosen
+if (before == null || before.sort(false) != chosen.sort(false)) runtimeColdPut('haiAllowSeen', chosen)
 }
 void haiEverydayFollow() {
 Map vals = everydayValues(haiEverydayLevels())
@@ -242,9 +257,10 @@ state.everydayApplied = vals
 if (!changed) return
 List queue = []
 try {
-((Map) rtRegistry(runtimePlat()).rules).each { Object id, Object eo ->
+Map pp = runtimePlat()
+((Map) rtRegistry(pp).rules).each { Object id, Object eo ->
 Map e = eo
-Map ix = e.index
+Map ix = rtIndexStored(pp, e)
 boolean uses = ix == null || !ix.containsKey('everyday') || ((List) ix.everyday).any { it in changed }
 if (uses && e.state in ['active', 'disabled']) queue << (id as String)
 }
@@ -269,7 +285,8 @@ if (doc != null) { Map got = checkerCall([op: 'everyday', doc: doc, values: ever
 if (f == null) { res.failed = (res.failed as int) + 1; log.warn "HAI Engine: Everyday words: ${id} could not be read; left as it was" }
 else if ((f.changed as int) == 0) {
 res.unchanged = (res.unchanged as int) + 1
-if (e.index == null || !((Map) e.index).containsKey('everyday')) rtRegistryTransition(pp, id, [e.state as String], e.state as String, [doc: doc])
+Map ix = rtIndexStored(pp, e)
+if (ix == null || !ix.containsKey('everyday')) rtRegistryTransition(pp, id, [e.state as String], e.state as String, [doc: doc])
 } else {
 Map kept = runtimeKeepText(pp, groovy.json.JsonOutput.toJson(f.doc))
 if (kept.kept > 0) { res.updated = (res.updated as int) + 1; haiInfo "HAI Engine: Everyday words: ${id} updated to the new levels" }
@@ -296,12 +313,23 @@ return parts.join('; ') + '.'
 }
 void haiInit() {
 state.haiCodeVersion = ENGINE_APP_VERSION
+state.remove('haiPageSeen'); state.remove('haiPageOpen')
 runtimePermissionDefaults()
 haiAudiencesInit()
 engineInit()
 runtimeInit()
 try { checkerChild() } catch (Exception e) { log.warn "HAI Engine: HAI Checker could not be added yet (${e.message})" }
 try { runtimeRelabelAll() } catch (Exception e) { log.warn "HAI Engine: the rules' app names could not be refreshed (${e.message})" }
+try { haiStateDiet() } catch (Exception e) { log.warn "HAI Engine: stored records were not tidied (${e.message}); the next Done tries again" }
+}
+void haiStateDiet() {
+RT_COLD_KEYS.each { String key -> runtimeColdGet(key) }
+if (RT_COLD_KEYS.any { state[it as String] != null }) runIn(2, 'haiColdFlush', [overwrite: true])
+Map pp = runtimePlat()
+int cands = rtCandidatesTidy(pp)
+int chs = rtChallengesSlim(pp)
+editorDeleteJobExpire()
+if (cands > 0 || chs > 0) haiInfo "HAI Engine: tidied stored records: ${cands} spent candidate(s) dropped, ${chs} spent challenge(s) slimmed"
 }
 void runtimeRelabelAll() {
 Map pp = runtimePlat()
@@ -328,6 +356,20 @@ haiInfo "HAI Engine: updated from ${was ?: 'an earlier build'} to ${ENGINE_APP_V
 state.haiCodeVersion = ENGINE_APP_VERSION
 log.warn "HAI Engine: setting up ${ENGINE_APP_VERSION} after a code update failed (${e.message}); press Done on the HAI Engine page."
 }
+haiKeyCheckAfterUpdate(was)
+}
+void haiKeyCheckAfterUpdate(String was) {
+try {
+if (was == null) log.warn "HAI Engine: no earlier version on record at this update; if a Claude API key was stored, this app's saved data was emptied"
+if (!state.engineKeyTail) { haiInfo "HAI Engine: no Claude API key on record after the update to ${ENGINE_APP_VERSION}"; return }
+String ks = engineKeyState()
+if (ks == 'readable') { haiInfo "HAI Engine: the Claude API key ending ...${state.engineKeyTail} is still readable after the update"; return }
+state.engineKeyFault = [why: ks, at: now(), version: ENGINE_APP_VERSION, from: was]
+String what = ks == 'missing' ? 'no longer stored (its encrypted value is gone)'
+: ks == 'empty' ? 'stored, but decrypt() returned nothing'
+: "stored, but decrypt() refused it (${ENGINE_KEY_WHY.get(app.id as String) ?: 'no reason given'})"
+log.warn "HAI Engine: after the update from ${was} to ${ENGINE_APP_VERSION} the Claude API key ending ...${state.engineKeyTail} is ${what}"
+} catch (Exception e) { log.warn "HAI Engine: the Claude API key could not be checked after the update (${e.message})" }
 }
 void runtimePermissionDefaults() {
 if (state.permissionDefaultsApplied) return
@@ -362,7 +404,7 @@ String haiEverydayScale() { return location?.temperatureScale == 'F' ? 'F' : 'C'
 Object haiEverydayDefault(String level, String scale) {
 return EVERYDAY_DEFAULTS.containsKey(level) ? EVERYDAY_DEFAULTS.get(level) : EVERYDAY_DEFAULTS.get(level + scale)
 }
-String haiVersion() { return ENGINE_APP_VERSION.replace('-dev', '') }
+String haiVersion() { return ENGINE_APP_VERSION.replace('-dev.', ' dev ').replace('-dev', '') }
 String haiHelpLine() {
 String report = "<a href='${HAI_ISSUES_URL}' target='_blank'>report it or give feedback on GitHub</a>"
 String thread = HAI_COMMUNITY_URL ? ", or ask in the <a href='${HAI_COMMUNITY_URL}' target='_blank'>HAI community thread</a>" : ''
@@ -370,13 +412,12 @@ return "<small>Need help or found a problem? ${report}${thread}.</small>".toStri
 }
 def appButtonHandler(String btn) {
 if (btn == null) return
-if (HAI_PAGE_BUTTONS.containsKey(btn)) state.haiPageOpen = HAI_PAGE_BUTTONS.get(btn)
 if (btn == 'engineClearSpendStop') { engineClearSpendStop(); return }
 if (btn == 'engineTestApiKey') { engineTestApiKey(); return }
 if (btn == 'haiDiagnostics') { haiDiagnosticsOn(); return }
 if (btn == 'haiRotateAccess') { haiRotateAccess(); return }
 if (btn == 'haiMigrationAdd') {
-try { addChildApp('gordonthelander', MIGRATION_CHILD_NAME, 'HAI Migration'); state.remove('haiNotice') }
+try { def m = addChildApp('gordonthelander', MIGRATION_CHILD_NAME, 'HAI Migration'); state.haiMigrationId = m?.id; state.remove('haiNotice') }
 catch (Exception e) {
 boolean notYet = false
 try { notYet = app.getInstallationState() != 'COMPLETE' } catch (Exception x) { notYet = false }
@@ -418,39 +459,33 @@ runtimeRuleName(a) <=> runtimeRuleName(b)
 [(e.ruleId.toString()): runtimeRuleName(e)]
 }
 }
-@Field static final Map HAI_PAGE_SECTIONS = [
-devices: ['runtimeAllowDevices', 'haiAutoApproveNew'],
-powers: ['runtimeAllowSetMode', 'runtimeAllowHsm', 'runtimeAllowHubPower', 'runtimeWritableVariables'],
-stop: ['haiDeactivateTarget'],
-endpoints: ['haiEndpointOn', 'haiEndpointGet', 'haiEndpointCloud'],
-mcp: ['haiMcpOn', 'haiMcpControl', 'haiMcpCloud']]
-@Field static final Map HAI_PAGE_BUTTONS = [haiDeactivate: 'stop', engineClearSpendStop: 'ai', engineTestApiKey: 'ai',
-haiRotateAccess: 'access', haiDiagnostics: 'health']
-String haiPageOpenSection() {
-String pressed = state.remove('haiPageOpen') as String
-Map seen = state.haiPageSeen instanceof Map ? state.haiPageSeen : null
-Map marks = [:]
-HAI_PAGE_SECTIONS.each { String k, List keys ->
-marks.put(k, keys.collect { String n ->
-Object v = settings[n]
-v instanceof List ? ((List) v).collect { x -> x instanceof String || x instanceof Number ? x : x?.id }.join(',') : "${v}"
-}.join('|').hashCode())
+Map haiPageHelp() {
+String text = editorHelpPage()
+Map fill = [docs: HAI_DOCS_URL, issues: HAI_ISSUES_URL, amRepo: AM_REPO_URL, amRepoShort: AM_REPO_URL.replace('https://', ''),
+keys: CLAUDE_KEYS_URL, keysShort: CLAUDE_KEYS_URL.replace('https://', '')]
+return [text: text, fill: fill, part: { String part, Map more = [:] -> editorHelpParts(text, part, more ? fill + more : fill) }]
 }
-boolean recent = seen != null && now() - ((seen.at ?: 0L) as long) < 1800000L
-String changed = recent ? (String) marks.keySet().find { String k -> seen.get(k) != null && seen.get(k) != marks.get(k) } : null
-state.haiPageSeen = marks + [at: now()]
-return pressed ?: changed
+void haiKeyTestIfNew() {
+String typed = (settings.engineApiKey as String)?.trim()
+if (!typed) return
+String mark = "${typed.length()}:${typed.length() > 4 ? typed[-4..-1] : ''}".toString()
+if (state.engineKeyTestedMark != mark) { state.engineKeyTestedMark = mark; engineTestApiKey() }
 }
+List haiNoticeLines(Map hp) {
+if (!state.haiNotice) return []
+String n = "${state.haiNotice}"
+return n.startsWith('help:') ? hp.part.call(n.substring(5)) : ["<b>${esc(n)}</b>".toString()]
+}
+String haiOnOff(Object v, boolean dflt) { return (v == null ? dflt : v == true) ? 'on' : 'off' }
 def haiMainPage() {
 boolean haiPending = false
 try { haiPending = app.getInstallationState() != 'COMPLETE' } catch (Exception e) { haiPending = false }
 try { if (state.haiApproveAll == null && haiPending) haiApproveAllOnce() } catch (Exception e) { log.warn "HAI Engine: could not approve devices on install: ${e.message}" }
 List haiOthers = haiPending ? haiOtherEngines() : []
-String haiHelpText = editorHelpPage()
-Map haiHelpFill = [docs: HAI_DOCS_URL, issues: HAI_ISSUES_URL, amRepo: AM_REPO_URL, amRepoShort: AM_REPO_URL.replace('https://', ''),
-keys: CLAUDE_KEYS_URL, keysShort: CLAUDE_KEYS_URL.replace('https://', '')]
-Closure pageHelp = { String part -> editorHelpParts(haiHelpText, part, haiHelpFill) }
-String haiOpen = haiPageOpenSection()
+Map hp = haiPageHelp()
+String haiHelpText = (String) hp.text
+Closure pageHelp = (Closure) hp.part
+haiKeyTestIfNew()
 dynamicPage(name: 'haiMainPage', title: "HAI Engine ${haiVersion()}${haiEnvLabel()}", install: !haiOthers, uninstall: true) {
 if (haiHelpText == null) {
 section() {
@@ -462,39 +497,34 @@ section() {
 paragraph "<b style='color:#b00020'>HAI Engine is already on this hub (app ${haiOthers.join(', ')}).</b> Do not press Done here: a second HAI Engine would run every rule twice. Remove this one, and open the existing HAI Engine from Apps."
 }
 }
-String haiNewer = haiNewerVersion()
-if (haiNewer) {
-section() {
-editorHelpParts(haiHelpText, 'newer', haiHelpFill + [newer: esc(haiNewer)]).each { paragraph it }
-}
-}
-Map haiAi = haiAiStatus()
-if (haiAi.available != true && haiAi.code != 'nokey') {
-section() {
-editorHelpParts(haiHelpText, 'ai-off', haiHelpFill + [why: esc(haiAi.why as String), act: esc(haiAi.act as String)]).each { paragraph it }
-}
-}
-boolean haiNotYet = false
-try { haiNotYet = app.getInstallationState() != 'COMPLETE' } catch (Exception e) { haiNotYet = false }
 if (!state.accessToken) { try { createAccessToken() } catch (Exception e) { } }
 section('The rule editor') {
 if (state.accessToken) {
 href name: 'haiEditorHref', title: 'Open the rule editor', required: false,
 url: haiEditorAddress(),
 description: 'Write, check, simulate and run your rules.'
-if (haiNotYet) pageHelp('editor-not-yet').each { paragraph it }
+if (haiPending) pageHelp('editor-not-yet').each { paragraph it }
 } else {
 pageHelp('editor-no-oauth').each { paragraph it }
 }
-if (state.haiNotice) ("${state.haiNotice}".startsWith('help:') ? pageHelp("${state.haiNotice}".substring(5)) : ["<b>${esc(state.haiNotice as String)}</b>"]).each { paragraph it }
-paragraph haiHelpLine()
+haiNoticeLines(hp).each { paragraph it }
 }
-section('HAI Overview', hideable: true, hidden: true) {
-pageHelp('overview').each { paragraph it }
+String haiNewer = haiNewerVersion()
+if (haiNewer) {
+section() {
+pageHelp('newer', [newer: esc(haiNewer)]).each { paragraph it }
+}
+}
+Map haiAi = haiAiStatus()
+if (haiAi.available != true && haiAi.code != 'nokey') {
+section() {
+pageHelp('ai-off', [why: esc(haiAi.why as String), act: esc(haiAi.act as String)]).each { paragraph it }
+href name: 'haiAiFixHref', page: 'haiAiPage', title: 'AI token and cost management', required: false, description: 'Open it to fix this.'
+}
 }
 section('Rule Machine') {
 def mig = haiMigrationChild()
-String amNeed = pageHelp('am-need').join(' ')
+String amNeed = state.haiAmSeen == true ? null : pageHelp('am-need').join(' ')
 if (state.haiAmSeen != true) {
 boolean found = ['ham-decode-dev.json', 'ham-decode.json'].any { String f ->
 try { byte[] b = downloadHubFile(f); return b != null && b.length > 2 && b[0] == (byte) 123 } catch (Exception e) { return false }
@@ -516,65 +546,40 @@ int haiDeviceCount = ((List) (settings.runtimeAllowDevices ?: [])).size()
 Map haiAll = state.haiApproveAll instanceof Map ? state.haiApproveAll : null
 if (haiDeviceCount == 0 && haiAll?.count) haiDeviceCount = haiAll.count as int
 boolean haiAllNew = haiAll != null && haiAll.seen != true && !haiAll.skipped
-if (haiAllNew && haiAll.count) section() { editorHelpParts(haiHelpText, 'all-devices', haiHelpFill + [count: haiAll.count]).each { paragraph it } }
-section(haiPermissionTitle('Approved devices:', "(${haiDeviceCount})"),
-hideable: true, hidden: haiDeviceCount > 0 && haiOpen != 'devices') {
-if (haiAllNew && haiAll.error) editorHelpParts(haiHelpText, 'all-devices-unread', haiHelpFill + [error: haiAll.error]).each { paragraph it }
-input 'runtimeAllowDevices', 'capability.*', title: 'Devices', multiple: true, required: false, submitOnChange: true
-input 'haiAutoApproveNew', 'bool', title: 'Approve new devices automatically', defaultValue: true, submitOnChange: true
-pageHelp('devices-new').each { paragraph it }
-if (settings.haiAutoApproveNew == false) paragraph '<b>Off:</b> devices added to the hub from now on are not approved, so HAI rules cannot use them and HAI Migration will not clone a Rule Machine rule that uses one until you approve it.'
+List haiVarsChosen = settings.runtimeWritableVariables instanceof List ? settings.runtimeWritableVariables : null
+section('Settings') {
+if (haiAllNew && haiAll.count) pageHelp('all-devices', [count: haiAll.count]).each { paragraph it }
+href name: 'haiDevicesHref', page: 'haiDevicesPage', required: false, title: "Approved devices (${haiDeviceCount})".toString(),
+description: "Devices HAI rules may use. New devices approved automatically: ${haiOnOff(settings.haiAutoApproveNew, true)}.".toString()
+href name: 'haiPowersHref', page: 'haiPowersPage', required: false, title: 'Mode, HSM, reboot and hub variables',
+description: ("Mode ${haiOnOff(settings.runtimeAllowSetMode, true).toUpperCase()}, HSM ${haiOnOff(settings.runtimeAllowHsm, true).toUpperCase()}, " +
+"Reboot ${haiOnOff(settings.runtimeAllowHubPower, true).toUpperCase()}, approved hub variables " +
+"${haiVarsChosen == null ? 'all' : haiVarsChosen.size()}.").toString()
+href name: 'haiStopHref', page: 'haiStopPage', required: false, title: 'Stop a rule', description: 'Deactivate a rule that is running.'
+href name: 'haiAiHref', page: 'haiAiPage', required: false, title: 'AI token and cost management',
+description: (engineKeyLostLine() ?: state.engineKeyTail ? "A Claude API key ending ...${state.engineKeyTail} is stored." :
+(engineHasKey() ? 'A Claude API key is stored.' : 'No Claude API key: the AI Rule Assistant is optional.')).toString()
+href name: 'haiEndpointsHref', page: 'haiEndpointsPage', required: false, title: 'Rule end points',
+description: "Other apps on this hub: ${haiOnOff(settings.runtimeAppApi, true)}. A web address: ${haiOnOff(settings.haiEndpointOn, false)}.".toString()
+href name: 'haiMcpHref', page: 'haiMcpPage', required: false, title: 'MCP endpoint',
+description: "An AI assistant may connect: ${haiOnOff(settings.haiMcpOn, false)}.".toString()
+href name: 'haiEverydayHref', page: 'haiEverydayPage', required: false, title: 'Everyday words',
+description: 'How dark is dark, how hot is hot: the levels behind the editor\'s light and weather words.'
+href name: 'haiAccessHref', page: 'haiAccessPage', required: false, title: 'Change access addresses',
+description: "Make HAI's addresses and tokens new, so old links stop working."
+href name: 'haiHealthHref', page: 'haiHealthPage', required: false, title: 'Health and diagnostics',
+description: 'Rules on this hub, recent features and logging.'
+href name: 'haiOverviewHref', page: 'haiOverviewPage', required: false, title: 'HAI Overview',
+description: 'What HAI is and does, with the user documents.'
+paragraph haiHelpLine()
 }
-Map haiVarOptions = runtimeHubVariableOptions()
-List haiVarsChosen = settings.runtimeWritableVariables == null ? (haiVarOptions.keySet() as List) : settings.runtimeWritableVariables
-boolean haiModeOn = settings.runtimeAllowSetMode != false
-boolean haiHsmOn = settings.runtimeAllowHsm != false
-boolean haiPowerOn = settings.runtimeAllowHubPower != false
-section(haiPermissionTitle('Mode', "[${haiModeOn ? 'ON' : 'OFF'}],", 'HSM', "[${haiHsmOn ? 'ON' : 'OFF'}],",
-'Reboot', "[${haiPowerOn ? 'ON' : 'OFF'}]",
-'and approved hub variables', "(${haiVarsChosen.size()})"),
-hideable: true, hidden: haiOpen != 'powers') {
-List haiModeNames = location.modes.collect { it.name.toString() }
-input 'runtimeAllowSetMode', 'bool', defaultValue: true, submitOnChange: true,
-title: "Allow rules to change the mode${haiModeNames ? " (${haiModeNames.join(', ')})" : ''}".toString()
-input 'runtimeAllowHsm', 'bool', defaultValue: true, submitOnChange: true,
-title: 'Allow rules to arm and disarm Hubitat Safety Monitor'
-input 'runtimeAllowHubPower', 'bool', defaultValue: true, submitOnChange: true,
-title: 'Allow rules to reboot or shut down the hub'
-input 'runtimeWritableVariables', 'enum', title: 'Approved hub variables', submitOnChange: true,
-options: haiVarOptions, multiple: true, required: false, defaultValue: haiVarOptions.keySet() as List
 }
-section('Stop a rule', hideable: true, hidden: haiOpen != 'stop') {
-pageHelp('stop-rule').each { paragraph it }
-input 'haiDeactivateTarget', 'enum', title: 'Rule', options: runtimeRuleOptions(), required: false, submitOnChange: true
-if (settings.haiDeactivateTarget) input 'haiDeactivate', 'button', title: 'Deactivate'
 }
-String typed = (settings.engineApiKey as String)?.trim()
-if (typed) {
-String mark = "${typed.length()}:${typed.length() > 4 ? typed[-4..-1] : ''}".toString()
-if (state.engineKeyTestedMark != mark) { state.engineKeyTestedMark = mark; engineTestApiKey() }
-}
-Long aiTestAt = (state.engineKeyTest instanceof Map ? ((Map) state.engineKeyTest).at : null) as Long
-boolean aiOpen = (haiAi.available != true && haiAi.code != 'nokey') || (aiTestAt != null && now() - aiTestAt < 120000L)
-section('AI token and cost management', hideable: true, hidden: !aiOpen && haiOpen != 'ai') {
-if (!engineHasKey()) pageHelp('ai-optional').each { paragraph it }
-input 'engineApiKey', 'password', required: false, submitOnChange: true,
-title: state.engineKeyTail ? "Claude API key - one ending ...${state.engineKeyTail} is stored. Type a new one to replace it.".toString()
-: 'Claude API key (stored on this hub only)'
-pageHelp('ai-keys').each { paragraph it }
-if (engineHasKey() && settings.engineSpendLimitUsd == null) pageHelp('ai-no-limit').each { paragraph it }
-input 'engineSpendLimitUsd', 'decimal', title: 'Total spending allowed for drafting (US$)', required: false
-paragraph "<small>${esc(engineDraftAverageText())}</small>"
-if (state.engineSpendStop) {
-editorHelpParts(haiHelpText, 'ai-stopped', haiHelpFill + [reason: esc((state.engineSpendStop.reason ?: 'the spending limit was reached') as String)]).each { paragraph it }
-input 'engineSpendLimitConfirmUsd', 'decimal', title: 'Type the spending limit again to confirm', required: false
-input 'engineClearSpendStop', 'button', title: 'Clear spending stop'
-}
-input 'engineEffort', 'enum', title: 'Effort', options: ['low', 'medium', 'high', 'xhigh'], defaultValue: 'high'
-input 'engineTestApiKey', 'button', title: 'Test the API key'
-if (state.engineKeyTest) paragraph engineKeyTestLine()
-}
-section('Rule end points', hideable: true, hidden: haiOpen != 'endpoints') {
+def haiEndpointsPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+dynamicPage(name: 'haiEndpointsPage', title: 'Rule end points') {
+section() {
 pageHelp('endpoints').each { paragraph it }
 input 'runtimeAppApi', 'bool', title: 'Let other apps on this hub run HAI rules', defaultValue: true
 pageHelp('endpoints-apps').each { paragraph it }
@@ -599,24 +604,13 @@ pageHelp('cloud-off').each { paragraph it }
 }
 }
 }
-section('Everyday words', hideable: true, hidden: true) {
-String scale = haiEverydayScale()
-String deg = "\u00b0${scale}".toString()
-Closure dv = { String level -> everydayNumber(haiEverydayDefault(level, scale)) }
-pageHelp('everyday').each { paragraph it }
-String evDone = haiEverydayReport()
-if (evDone) paragraph "<small>Last change: ${evDone}</small>".toString()
-input 'everydayDarkBelow', 'decimal', title: 'Dark: under this many lux', required: false, defaultValue: dv('darkBelow')
-input 'everydayOvercastFrom', 'decimal', title: 'Dusk or dawn up to, and overcast from, this many lux', required: false, defaultValue: dv('overcastFrom')
-input 'everydayBrightFrom', 'decimal', title: 'Bright day: this many lux or more', required: false, defaultValue: dv('brightFrom')
-input 'everydayHotFrom', 'decimal', title: "Hot: this many ${deg} or more".toString(), required: false, defaultValue: dv('hotFrom')
-input 'everydayColdTo', 'decimal', title: "Cold: this many ${deg} or less".toString(), required: false, defaultValue: dv('coldTo')
-input 'everydayWindyFrom', 'decimal', title: 'Windy: wind speed this or more, in the unit your weather device reports', required: false, defaultValue: dv('windyFrom')
-pageHelp('everyday-light').each { paragraph it }
-input 'everydayWeatherDevice', 'capability.temperatureMeasurement', title: 'Weather device', required: false, multiple: false
-pageHelp('everyday-weather').each { paragraph it }
 }
-section('MCP endpoint', hideable: true, hidden: haiOpen != 'mcp') {
+}
+def haiMcpPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+dynamicPage(name: 'haiMcpPage', title: 'MCP endpoint') {
+section() {
 pageHelp('mcp').each { paragraph it }
 input 'haiMcpOn', 'bool', title: 'Let an AI assistant connect (MCP)', defaultValue: false, submitOnChange: true
 if (settings.haiMcpOn != true) {
@@ -637,11 +631,126 @@ pageHelp('mcp-cloud-off').each { paragraph it }
 }
 }
 }
-section('Change access addresses', hideable: true, hidden: haiOpen != 'access') {
-pageHelp('access').each { paragraph it }
+}
+}
+def haiOverviewPage() {
+Map hp = haiPageHelp()
+dynamicPage(name: 'haiOverviewPage', title: 'HAI Overview') {
+section() { ((Closure) hp.part).call('overview').each { paragraph it } }
+}
+}
+def haiDevicesPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+Map haiAll = state.haiApproveAll instanceof Map ? state.haiApproveAll : null
+boolean haiAllNew = haiAll != null && haiAll.seen != true && !haiAll.skipped
+dynamicPage(name: 'haiDevicesPage', title: 'Approved devices') {
+section() {
+if (haiAllNew && haiAll.error) pageHelp('all-devices-unread', [error: haiAll.error]).each { paragraph it }
+input 'runtimeAllowDevices', 'capability.*', title: 'Devices', multiple: true, required: false, submitOnChange: true
+input 'haiAutoApproveNew', 'bool', title: 'Approve new devices automatically', defaultValue: true, submitOnChange: true
+pageHelp('devices-new').each { paragraph it }
+if (settings.haiAutoApproveNew == false) paragraph '<b>Off:</b> devices added to the hub from now on are not approved, so HAI rules cannot use them and HAI Migration will not clone a Rule Machine rule that uses one until you approve it.'
+}
+}
+}
+def haiPowersPage() {
+Map haiVarOptions = runtimeHubVariableOptions()
+List haiVarsChosen = settings.runtimeWritableVariables == null ? (haiVarOptions.keySet() as List) : settings.runtimeWritableVariables
+boolean haiModeOn = settings.runtimeAllowSetMode != false
+boolean haiHsmOn = settings.runtimeAllowHsm != false
+boolean haiPowerOn = settings.runtimeAllowHubPower != false
+dynamicPage(name: 'haiPowersPage', title: 'Mode, HSM, reboot and hub variables') {
+section(haiPermissionTitle('Mode', "[${haiModeOn ? 'ON' : 'OFF'}],", 'HSM', "[${haiHsmOn ? 'ON' : 'OFF'}],",
+'Reboot', "[${haiPowerOn ? 'ON' : 'OFF'}]",
+'and approved hub variables', "(${haiVarsChosen.size()})")) {
+List haiModeNames = location.modes.collect { it.name.toString() }
+input 'runtimeAllowSetMode', 'bool', defaultValue: true, submitOnChange: true,
+title: "Allow rules to change the mode${haiModeNames ? " (${haiModeNames.join(', ')})" : ''}".toString()
+input 'runtimeAllowHsm', 'bool', defaultValue: true, submitOnChange: true,
+title: 'Allow rules to arm and disarm Hubitat Safety Monitor'
+input 'runtimeAllowHubPower', 'bool', defaultValue: true, submitOnChange: true,
+title: 'Allow rules to reboot or shut down the hub'
+input 'runtimeWritableVariables', 'enum', title: 'Approved hub variables', submitOnChange: true,
+options: haiVarOptions, multiple: true, required: false, defaultValue: haiVarOptions.keySet() as List
+}
+}
+}
+def haiStopPage() {
+Map hp = haiPageHelp()
+dynamicPage(name: 'haiStopPage', title: 'Stop a rule') {
+section() {
+((Closure) hp.part).call('stop-rule').each { paragraph it }
+input 'haiDeactivateTarget', 'enum', title: 'Rule', options: runtimeRuleOptions(), required: false, submitOnChange: true
+if (settings.haiDeactivateTarget) input 'haiDeactivate', 'button', title: 'Deactivate'
+haiNoticeLines(hp).each { paragraph it }
+}
+}
+}
+def haiAiPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+haiKeyTestIfNew()
+dynamicPage(name: 'haiAiPage', title: 'AI token and cost management') {
+section() {
+String keyLost = engineKeyLostLine()
+if (keyLost) paragraph "<b>${esc(keyLost)}</b>".toString()
+else if (!engineHasKey()) pageHelp('ai-optional').each { paragraph it }
+input 'engineApiKey', 'password', required: false, submitOnChange: true,
+title: state.engineKeyTail && !keyLost ? "Claude API key - one ending ...${state.engineKeyTail} is stored. Type a new one to replace it.".toString()
+: 'Claude API key (stored on this hub only)'
+pageHelp('ai-keys').each { paragraph it }
+if (engineHasKey() && settings.engineSpendLimitUsd == null) pageHelp('ai-no-limit').each { paragraph it }
+input 'engineSpendLimitUsd', 'decimal', title: 'Total spending allowed for drafting (US$)', required: false
+paragraph "<small>${esc(engineDraftAverageText())}</small>"
+if (state.engineSpendStop) {
+pageHelp('ai-stopped', [reason: esc((state.engineSpendStop.reason ?: 'the spending limit was reached') as String)]).each { paragraph it }
+input 'engineSpendLimitConfirmUsd', 'decimal', title: 'Type the spending limit again to confirm', required: false
+input 'engineClearSpendStop', 'button', title: 'Clear spending stop'
+}
+input 'engineEffort', 'enum', title: 'Effort', options: ['low', 'medium', 'high', 'xhigh'], defaultValue: 'high'
+input 'engineTestApiKey', 'button', title: 'Test the API key'
+if (state.engineKeyTest) paragraph engineKeyTestLine()
+}
+}
+}
+def haiEverydayPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+String scale = haiEverydayScale()
+String deg = "°${scale}".toString()
+Closure dv = { String level -> everydayNumber(haiEverydayDefault(level, scale)) }
+dynamicPage(name: 'haiEverydayPage', title: 'Everyday words') {
+section() {
+pageHelp('everyday').each { paragraph it }
+String evDone = haiEverydayReport()
+if (evDone) paragraph "<small>Last change: ${evDone}</small>".toString()
+input 'everydayDarkBelow', 'decimal', title: 'Dark: under this many lux', required: false, defaultValue: dv('darkBelow')
+input 'everydayOvercastFrom', 'decimal', title: 'Dusk or dawn up to, and overcast from, this many lux', required: false, defaultValue: dv('overcastFrom')
+input 'everydayBrightFrom', 'decimal', title: 'Bright day: this many lux or more', required: false, defaultValue: dv('brightFrom')
+input 'everydayHotFrom', 'decimal', title: "Hot: this many ${deg} or more".toString(), required: false, defaultValue: dv('hotFrom')
+input 'everydayColdTo', 'decimal', title: "Cold: this many ${deg} or less".toString(), required: false, defaultValue: dv('coldTo')
+input 'everydayWindyFrom', 'decimal', title: 'Windy: wind speed this or more, in the unit your weather device reports', required: false, defaultValue: dv('windyFrom')
+pageHelp('everyday-light').each { paragraph it }
+input 'everydayWeatherDevice', 'capability.temperatureMeasurement', title: 'Weather device', required: false, multiple: false
+pageHelp('everyday-weather').each { paragraph it }
+}
+}
+}
+def haiAccessPage() {
+Map hp = haiPageHelp()
+dynamicPage(name: 'haiAccessPage', title: 'Change access addresses') {
+section('Change access addresses') {
+((Closure) hp.part).call('access').each { paragraph it }
 input 'haiRotateAccess', 'button', title: "Change HAI's access addresses"
 }
-section('Health and diagnostics', hideable: true, hidden: haiOpen != 'health') {
+}
+}
+def haiHealthPage() {
+Map hp = haiPageHelp()
+Closure pageHelp = (Closure) hp.part
+dynamicPage(name: 'haiHealthPage', title: 'Health and diagnostics') {
+section() {
 paragraph haiHealthLine()
 haiDiagnosticLines().each { String line -> paragraph "<small>${esc(line)}</small>".toString() }
 if (haiDiagnosticsActive()) {
@@ -700,11 +809,11 @@ String seen = at == null ? 'has not reported' :
 : "reporting, last at ${runtimeClock().call(at)}".toString())
 out << "Weather device: ${wx.displayName}, ${seen}.".toString()
 }
-Map pairs = (state.migPairs ?: [:])
+Map pairs = haiPairs()
 List switched = pairs.values().findAll { it instanceof Map && ((Map) it).phase == 'switched' && ((Map) it).haiRuleId != null }
 if (switched) {
 Map runs = [:]
-((List) (((Map) (state.runtimeSummary ?: [:])).rules ?: [])).each { Object o -> if (o instanceof Map) runs.put(((Map) o).id as String, o) }
+((List) (runtimeSummaryGet().rules ?: [])).each { Object o -> if (o instanceof Map) runs.put(((Map) o).id as String, o) }
 int wrong = switched.count { Object p -> ((Map) (runs.get(((Map) p).haiRuleId as String) ?: [:])).lastRunProblem } as int
 int ran = switched.count { Object p -> ((Map) (runs.get(((Map) p).haiRuleId as String) ?: [:])).lastRunAt != null } as int
 int n = switched.size()
@@ -716,12 +825,12 @@ return out
 }
 String haiHealthLine() {
 Map reg = (rtRegistry(runtimePlat()).rules ?: [:])
-int live = reg.values().count { it instanceof Map && ((Map) it).index != null } as int
+int live = reg.values().count { it instanceof Map && ((Map) it).state != 'removed' } as int
 Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.4'
+@Field static final String ENGINE_APP_VERSION = '1.0.5'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -782,8 +891,7 @@ if (receipt?.ok != true) log.warn "HAI Engine: submission ${payload?.ruleId} not
 Map engineInventory(Collection<String> onlyIds = null, Map forDoc = null, boolean withValues = true) {
 Map inv = invNew()
 Map byDriver = [:]
-List selected = (settings.runtimeAllowDevices ?: []) as List
-if (onlyIds != null) selected = selected.findAll { it != null && onlyIds.contains(it.id.toString()) }
+Collection selected = haiAllowedById(onlyIds).values()
 selected.each { dev ->
 List unavailable = []
 String driverKey = (dev.typeName ?: "device ${dev.id}").toString()
@@ -872,14 +980,21 @@ inv.devices[id] = row
 inv.modeIds = [:]
 location.modes.each { m -> inv.modes << m.name.toString(); inv.modeIds[m.id.toString()] = m.name.toString() }
 inv.currentMode = location.mode?.toString()
-Object writable = ((Map) (state.runtimeSummary ?: [:])).writableVariables
+Map summary = runtimeSummaryGet()
+Object writable = summary.writableVariables
 inv.ruleNames = [:]
-((List) (((Map) (state.runtimeSummary ?: [:])).rules ?: [])).each { Object r ->
+inv.rulesPaused = [:]
+((List) (summary.rules ?: [])).each { Object r ->
 if (r instanceof Map && ((Map) r).id) {
-((Collection) inv.rules) << (((Map) r).id as String)
-((Map) inv.ruleNames).put(((Map) r).id as String, ((Map) r).name ?: ((Map) r).id)
+Map row = r
+((Collection) inv.rules) << (row.id as String)
+((Map) inv.ruleNames).put(row.id as String, row.name ?: row.id)
+String said = row.readable == false ? null : row.paused == true ? 'paused' : row.state == 'disabled' ? 'stopped' :
+row.state == 'active' ? 'running' : null
+if (said != null) ((Map) inv.rulesPaused).put(row.id as String, said)
 }
 }
+if (forDoc != null && haiDocNames(forDoc, 'hsmStatus')) { try { inv.hsmStatus = location.hsmStatus?.toString() } catch (Exception e) { } }
 inv.rmRuleNames = [:]
 if (forDoc == null || rtDocUsesRmRules(forDoc)) { try {
 schemaRmRuleRows(RMUtils.getRuleList('5.0')).each { Map r -> ((Collection) inv.rmRules) << r.id; ((Map) inv.rmRuleNames).put(r.id, r.name) }
@@ -891,7 +1006,33 @@ catch (Exception e) { log.warn "HAI Engine: hub variables could not be read (${e
 schemaMarkConnectors(inv)
 return inv
 }
-Map engineSun() {
+boolean haiDocNames(Object node, String what) {
+if (node instanceof Map) {
+Map m = node
+if (m.type == what || m.kind == what) return true
+return m.any { k, v -> k != 'refs' && (v instanceof Map || v instanceof List) && haiDocNames(v, what) }
+}
+if (node instanceof List) return ((List) node).any { haiDocNames(it, what) }
+return false
+}
+@Field static final java.util.concurrent.ConcurrentHashMap HAI_SUN_CACHE = new java.util.concurrent.ConcurrentHashMap()
+Map haiSunCached(String kind, int days, Closure compute) {
+String key
+try {
+TimeZone tz = location.timeZone
+key = "${app.id}:${kind}:${new Date(now()).format('yyyy-MM-dd', tz)}:${tz?.ID}:${location.latitude}:${location.longitude}".toString()
+} catch (Exception e) { return compute() }
+Map kept = HAI_SUN_CACHE.get(key)
+if (kept != null) return new LinkedHashMap(kept)
+Map out = compute()
+if (out != null && out.size() == days) {
+HAI_SUN_CACHE.keySet().findAll { it.toString().startsWith("${app.id}:${kind}:".toString()) }.each { HAI_SUN_CACHE.remove(it) }
+HAI_SUN_CACHE.put(key, new LinkedHashMap(out))
+}
+return out
+}
+Map engineSun() { return haiSunCached('engine', ENGINE_SUN_DAYS as int) { engineSunNow() } }
+Map engineSunNow() {
 Map out = [:]
 TimeZone tz = location.timeZone
 for (int i = 0; i < ENGINE_SUN_DAYS; i++) {
@@ -908,6 +1049,8 @@ return out
 Map engineOpts(Map extra = [:]) {
 Map o = [now: now(), zone: location.timeZone.ID, effort: settings.engineEffort ?: 'high', activeRule: null,
 sun: engineSun()]
+try { if (location.latitude != null && location.longitude != null) { o.lat = location.latitude as double; o.lon = location.longitude as double } }
+catch (Exception e) { }
 o.putAll(extra)
 return o
 }
@@ -956,14 +1099,36 @@ if (settings.containsKey('engineApiKey')) app.removeSetting('engineApiKey')
 }
 void engineKeyStore(String plain) {
 String enc = null
-try { enc = encrypt(plain) } catch (Throwable t) { enc = null }
+try { enc = encrypt(plain) } catch (Throwable t) { enc = null; log.warn "HAI Engine: the hub could not encrypt the Claude API key (${t.message}); it is kept masked instead" }
 if (enc) { state.engineKeyEnc = enc; state.remove('engineKeyMasked') }
 else { state.engineKeyMasked = engineKeyMask(plain); state.remove('engineKeyEnc') }
+state.remove('engineKeyFault')
+}
+String engineKeyState() {
+if (state.engineKeyEnc) {
+try { return decrypt(state.engineKeyEnc as String) ? 'readable' : 'empty' } catch (Throwable t) { ENGINE_KEY_WHY.put(app.id as String, (t.message ?: 'no reason given') as String); return 'unreadable' }
+}
+if (state.engineKeyMasked) return engineKeyUnmask(state.engineKeyMasked as String) ? 'readable' : 'unreadable'
+return 'missing'
+}
+String engineKeyLostLine() {
+if (!state.engineKeyTail || (settings.engineApiKey as String)?.trim()) return null
+String st = engineKeyState()
+if (st == 'readable') return null
+return st != 'missing'
+? "The Claude API key ending ...${state.engineKeyTail} is stored but this hub could not read it. Enter it again to use the AI Rule Assistant.".toString()
+: "The Claude API key ending ...${state.engineKeyTail} is no longer stored. Enter it again to use the AI Rule Assistant.".toString()
 }
 String engineKey() {
 String entered = settings.engineApiKey as String
 if (entered != null && !entered.trim().isEmpty()) return entered.trim()
-if (state.engineKeyEnc) { try { return decrypt(state.engineKeyEnc as String) as String } catch (Throwable t) { return null } }
+if (state.engineKeyEnc) {
+try { return decrypt(state.engineKeyEnc as String) as String }
+catch (Throwable t) {
+if (state.engineKeyFault?.why != 'unreadable') { state.engineKeyFault = [why: 'unreadable', at: now(), version: ENGINE_APP_VERSION]; log.warn "HAI Engine: the stored Claude API key could not be decrypted (${t.message}); enter it again under AI token and cost management" }
+return null
+}
+}
 String old = engineKeyUnmask(state.engineKeyMasked as String)
 if (old) engineKeyStore(old)
 return old
@@ -1230,16 +1395,31 @@ double engineSpendNow() {
 double current = (((Map) (engineSessionMark() ?: [:])).committedUsd ?: 0.0d) as double
 return ((state.engineSpentUsd ?: 0.0d) as double) + current
 }
-@Field static final List ENGINE_FILED = ['editorDrafts', 'proposals', 'proposalRules', 'engineSession', 'engineOutcome', 'engineAmendment']
+@Field static final List ENGINE_FILED = ['editorDrafts', 'proposals', 'proposalRules', 'engineSession', 'engineOutcome', 'engineAmendment', 'migPairs']
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_FILED_TEXT = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap ENGINE_FILED_FAILED = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap ENGINE_KEY_WHY = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.Semaphore ENGINE_PAIRS_LOCK = new java.util.concurrent.Semaphore(1)
 String engineFiledFile(String name) { return "hai-engine-${app.id}-${name}.json".toString() }
 String filedText(String name) {
 String key = "${app.id}:${name}".toString()
 String text = (String) ENGINE_FILED_TEXT.get(key)
 if (text == null) {
+Object pending = ((Map) (state.filedPending ?: [:])).get(name)
+if (pending instanceof String) {
+text = (String) pending
+runIn(30, 'haiFiledRetry', [overwrite: true])
+} else {
 byte[] b = null
-try { b = downloadHubFile(engineFiledFile(name)) } catch (Exception e) { b = null }
+boolean failed = false
+try { b = downloadHubFile(engineFiledFile(name)) } catch (Exception e) { b = null; failed = true }
 text = b == null || b.length == 0 ? '' : new String(b, 'UTF-8')
+if (failed) {
+Boolean there = filedExists(engineFiledFile(name))
+if (there != false) { ENGINE_FILED_FAILED.put(key, true); return null }
+}
+ENGINE_FILED_FAILED.remove(key)
+}
 ENGINE_FILED_TEXT.put(key, text)
 }
 return text.isEmpty() ? null : text
@@ -1278,17 +1458,58 @@ if (text == ENGINE_FILED_TEXT.get(key)) return
 try {
 uploadHubFile(engineFiledFile(name), text.getBytes('UTF-8'))
 ENGINE_FILED_TEXT.put(key, text)
+ENGINE_FILED_FAILED.remove(key)
+Map pend = (state.filedPending ?: [:])
+if (pend.containsKey(name)) { Map next = new LinkedHashMap(pend); next.remove(name); state.filedPending = next ?: null }
 } catch (Exception e) {
-log.warn "HAI Engine: ${engineFiledFile(name)} not written (${e.message})"
+log.warn "HAI Engine: ${engineFiledFile(name)} not written (${e.message}); kept and retried"
 ENGINE_FILED_TEXT.put(key, text)
+if (name == 'migPairs') {
+Map next = new LinkedHashMap((Map) (state.filedPending ?: [:]))
+next.put(name, text)
+state.filedPending = next
+runIn(30, 'haiFiledRetry', [overwrite: true])
+}
 }
 if (state[name] != null) runIn(2, 'haiFiledMove', [overwrite: true])
+}
+Boolean filedExists(String fileName) {
+Boolean there = null
+try {
+httpGet([uri: 'http://127.0.0.1:8080/hub/fileManager/json', timeout: 10]) { resp ->
+Object d = resp.data
+List files = d instanceof List ? d : (d instanceof Map && ((Map) d).files instanceof List ? ((Map) d).files : null)
+if (files != null) there = files.any { Object f -> ((f instanceof Map ? ((Map) f).name : f) as String) == fileName }
+}
+} catch (Exception e) { there = null }
+return there
+}
+def haiFiledRetry() {
+Map pend = (state.filedPending ?: [:])
+if (pend.isEmpty()) return
+Map left = [:]
+pend.each { Object k, Object v ->
+String key = "${app.id}:${k}".toString()
+boolean ledger = k == 'migPairs'
+boolean held = false
+try {
+if (ledger) { held = ENGINE_PAIRS_LOCK.tryAcquire(10L, java.util.concurrent.TimeUnit.SECONDS); if (!held) { left.put(k, v); return } }
+String newest = (String) ENGINE_FILED_TEXT.get(key)
+if (newest != null && newest != v) return
+uploadHubFile(engineFiledFile(k as String), ((String) v).getBytes('UTF-8'))
+ENGINE_FILED_FAILED.remove(key)
+} catch (Exception e) { left.put(k, v) }
+finally { if (held) ENGINE_PAIRS_LOCK.release() }
+}
+state.filedPending = left ?: null
+if (left) { log.warn "HAI Engine: ${left.keySet().join(', ')} still not written; trying again in 5 minutes"; runIn(300, 'haiFiledRetry', [overwrite: true]) }
 }
 def haiFiledMove() {
 ENGINE_FILED.each { String name ->
 Object old = state[name]
 if (old == null) return
 if (filedText(name) == null) {
+if (ENGINE_FILED_FAILED.containsKey("${app.id}:${name}".toString())) return
 try {
 String text = groovy.json.JsonOutput.toJson(old)
 uploadHubFile(engineFiledFile(name), text.getBytes('UTF-8'))
@@ -1310,11 +1531,14 @@ void engineStoreOutcome(Map outcome) {
 Map b = checkerCall([op: 'bound', outcome: outcome])
 filedPut('engineOutcome', b.checkerError ? outcome : b.outcome)
 }
-Map engineRemember(Map proposal, Map rule = null, boolean needsFixing = false, Double costUsd = null, boolean sameRuleDraft = false) {
+Map engineRemember(Map proposal, Map rule = null, boolean needsFixing = false, Double costUsd = null, boolean sameRuleDraft = false,
+Map receipt = null) {
 List kept = (filed('proposals') ?: [])
 kept.removeAll { it.evidenceId == proposal.evidenceId }
-kept.add(0, [evidenceId: proposal.evidenceId, ruleHash: proposal.ruleHash, ready: proposal.ready, at: now(),
-name: (proposal.rendering ?: [''])[0], source: proposal.inputs?.source])
+Map row = [evidenceId: proposal.evidenceId, ruleHash: proposal.ruleHash, ready: proposal.ready, at: now(),
+name: (proposal.rendering ?: [''])[0], source: proposal.inputs?.source]
+if (receipt != null) row.receipt = receipt
+kept.add(0, row)
 List proposals = kept.take(ENGINE_MAX_PROPOSALS)
 filedPut('proposals', proposals)
 Set listed = proposals.collect { it.evidenceId } as Set
@@ -1484,7 +1708,7 @@ inputSchema: [type: 'object', properties: [state: [type: 'string', enum: ['runni
 name: [type: 'string', description: 'Optional: only rules whose name contains this text.']]],
 annotations: mcpReadOnly()],
 [name: 'hai_get_rule', title: 'Read a rule on this hub',
-description: "One rule: its definition (hai.rule/1), the hub's plain-English read-back, its state, whether that definition is the version the hub runs, and its recent runs with why each acted or did not. Use the recent runs to answer why something did or did not happen. To change the rule, propose a new version with the same id.",
+description: "One rule: its definition (hai.rule/1), the hub's plain-English read-back (renderingNow: the same with today's values in brackets, such as sun times, readings and the mode; show that one to a person), its state, whether that definition is the version the hub runs, and its recent runs with why each acted or did not. Use the recent runs to answer why something did or did not happen. To change the rule, propose a new version with the same id.",
 inputSchema: [type: 'object', properties: [ruleId: ruleKey], required: ['ruleId']],
 annotations: mcpReadOnly()],
 [name: 'hai_rules_using', title: 'Find the rules that use something',
@@ -1506,7 +1730,7 @@ inputSchema: [type: 'object', properties: [request: requestArg, rule: ruleArg, r
 required: ['request', 'rule', 'requirements']],
 annotations: [readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false]],
 [name: 'hai_render_rule', title: 'Read a rule back in plain English',
-description: "The hub's plain-English read-back of a rule document, with its findings.",
+description: "The hub's plain-English read-back of a rule document, with its findings. renderingNow is the same read-back with today's values in brackets (sun times, readings, the mode); advisories lists windows that invert with the seasons.",
 inputSchema: [type: 'object', properties: [rule: ruleArg], required: ['rule']],
 annotations: mcpReadOnly()],
 [name: 'hai_describe', title: 'Everything at once (replaced)',
@@ -1537,14 +1761,37 @@ return tools
 Map mcpHubDoc(Object ruleId) {
 try {
 if (!(ruleId instanceof String)) return null
-Map e = rtEntry(runtimePlat(), ruleId as String)
-if (e == null || e.state == 'removed' || runtimeChild(e.childId) == null) return null
+Map pp = runtimePlat([hold: true])
+Map e = rtEntry(pp, ruleId as String)
+if (e == null || e.state == 'removed') return null
+Map cached = haiCachedLiveDoc(e)
+if (cached != null) return cached
+if (runtimeChild(e.childId) == null) return null
 Map child = runtimeChildCall(e.childId, 'haiRuntimeState', [])
 return child?.doc instanceof Map ? child.doc : null
 } catch (Exception ex) {
 log.warn "HAI Engine MCP: the hub's version of ${ruleId} was not read (${ex.message})"
 return null
 }
+}
+void haiCacheLiveDoc(Map e, Map child) {
+if (e?.childId == null || e.epoch == null || !(e.state in ['active', 'disabled'])) return
+if (child?.epoch == null || child.epoch.toString() != e.epoch.toString()) return
+String eh = (e.ruleHash ?: '') as String
+String ch = (child.ruleHash ?: '') as String
+if (eh && ch && eh != ch) return
+String k = "${e.childId}:${e.epoch}:${e.ruleHash}".toString()
+Map seen = AM_STATE_DOCS.get(app.id.toString())
+if (seen != null && seen.containsKey(k)) return
+Map docs = new LinkedHashMap((Map) (seen ?: [:]))
+docs.put(k, runtimeCopy(child.doc))
+AM_STATE_DOCS.put(app.id.toString(), docs)
+}
+Map haiCachedLiveDoc(Map e) {
+if (e?.childId == null || e.epoch == null || !(e.state in ['active', 'disabled'])) return null
+Map seen = AM_STATE_DOCS.get(app.id.toString())
+Object d = seen?.get("${e.childId}:${e.epoch}:${e.ruleHash}".toString())
+return d instanceof Map ? runtimeCopy(d) : null
 }
 Map mcpCall(String name, Map args) {
 if (args.rule != null) {
@@ -1558,7 +1805,8 @@ Map inv = name == 'hai_describe' ? engineInventory()
 : (name in ['hai_render_rule', 'hai_propose_rule'] && args.rule instanceof Map) ? engineInventory(editorDocDeviceIds(args.rule), args.rule)
 : null
 Map out
-List summaryRows = (((Map) (state.runtimeSummary ?: [:])).rules ?: [])
+Map summary = name in ['hai_list_rules', 'hai_get_rule', 'hai_set_rule_state', 'hai_run_rule'] ? runtimeSummaryGet() : [:]
+List summaryRows = (summary.rules ?: [])
 switch (name) {
 case 'hai_list_rules':
 out = mcpRulesList(summaryRows, args.state, args.name, { long t -> mcpWhen(t) })
@@ -1568,7 +1816,8 @@ Object key = args.ruleId
 Map found = mcpFindRule(summaryRows, key)
 if (found.row != null) key = ((Map) found.row).id
 else if (found.candidates) { out = found; break }
-out = editorGetRule(key, (filed('editorDrafts') ?: []), state.runtimeSummary, mcpHubDoc(key))
+out = editorGetRule(key, (filed('editorDrafts') ?: []), summary, mcpHubDoc(key))
+if (out.rule instanceof Map) mcpAddValuesNow(out, out.rule)
 if (!out.error && out.isTheHubsVersion == true) {
 Map line = runtimeRecentLine(key).line
 if (line != null) {
@@ -1583,7 +1832,7 @@ out = mcpRulesUsing(mcpRuleDocs(), args.query)
 if (!out.error && ((List) out.rules).isEmpty()) out.putAll(mcpUnusedThing(args.query as String))
 break
 case 'hai_list_devices':
-out = mcpDevicesList((Map) engineInventory().devices, args.name, args.max)
+out = mcpDevicesList(mcpDeviceRows(), args.name, args.max)
 break
 case 'hai_set_rule_state':
 out = mcpSetRuleState(summaryRows, args)
@@ -1610,10 +1859,10 @@ if (name == 'hai_propose_rule' && (!(args.request instanceof String) || ((String
 out = [error: "request must be the person's original words"]
 break
 }
-out = checkerCall([op: 'mcp', name: name, args: args, inv: inv,
+out = checkerCall([op: 'mcp', name: name, args: args, inv: inv, own: haiRuleOwnVariables((Map) args.rule),
 active: name == 'hai_propose_rule' ? mcpHubDoc(((Map) args.rule).id) : null,
-opts: name == 'hai_propose_rule' ? engineOpts([request: args.request, source: 'mcp']) : null])
-if (name == 'hai_propose_rule' && !out.checkerError) engineRemember(out, args.rule, false, null, true)
+opts: name == 'hai_propose_rule' ? engineOpts([request: args.request, source: 'mcp']) : engineOpts()])
+if (name == 'hai_propose_rule' && !out.checkerError) engineRemember(out, args.rule, false, null, true, mcpProposalReceipt(out, args.rule))
 break
 default:
 return [content: [[type: 'text', text: "Unknown tool: ${name.take(64)}".toString()]], isError: true]
@@ -1622,11 +1871,42 @@ if (out.checkerError) out = [error: out.message as String]
 String text = groovy.json.JsonOutput.toJson(out)
 return [content: [[type: 'text', text: text]], isError: out.containsKey('error')]
 }
+void mcpAddValuesNow(Map out, Map doc) {
+if (out == null || out.error || doc == null) return
+try {
+Map got = checkerCall([op: 'mcp', name: 'hai_values_now', args: [rule: doc], inv: engineInventory(editorDocDeviceIds(doc), doc),
+own: haiRuleOwnVariables(doc), opts: engineOpts()])
+if (got?.renderingNow instanceof List) {
+out.renderingNow = got.renderingNow
+out.renderingNowNote = got.renderingNowNote
+if (got.advisories) out.advisories = got.advisories
+}
+} catch (Exception e) {
+log.warn "HAI Engine: the read-back with values now was left out (${e.message})"
+}
+}
+Map mcpDeviceRows() {
+Map byDriver = [:]
+Map out = new LinkedHashMap()
+haiAllowedById().values().each { dev ->
+String driverKey = (dev.typeName ?: "device ${dev.id}").toString()
+List cmds = byDriver.get(driverKey)
+if (cmds == null) {
+try { cmds = dev.supportedCommands.collect { c -> c.name.toString() }.unique() } catch (Exception e) { cmds = [] }
+byDriver.put(driverKey, cmds)
+}
+String room = null
+try { room = dev.roomName } catch (Exception e) { room = null }
+String id = "dev:${dev.id}".toString()
+out.put(id, [id: id, name: dev.displayName.toString(), room: room, commands: cmds])
+}
+return out
+}
 String mcpWhen(long t) {
 try { return new Date(t).format('yyyy-MM-dd HH:mm', location.timeZone) } catch (Exception e) { return new Date(t).format('yyyy-MM-dd HH:mm') }
 }
 List mcpRuleDocs() {
-Map pp = runtimePlat()
+Map pp = runtimePlat([hold: true])
 List paused = (state.runtimePaused ?: [])
 Map seen = (AM_STATE_DOCS.get(app.id.toString()) ?: [:])
 Map docs = new LinkedHashMap(seen)
@@ -1642,6 +1922,11 @@ return out
 }
 Map mcpControlOff() {
 return [error: "Putting rules on the hub, starting, stopping, pausing and running them is turned off for AI assistants. The owner can turn on 'Let the assistant put rules on the hub and start, stop, pause and run them' on the HAI Engine page."]
+}
+Map mcpProposalReceipt(Map out, Map rule) {
+if (out?.ready != true || ((Map) (out.validation ?: [:])).activatable != true || ((Map) (out.validation ?: [:])).complete == false) return null
+if (!((List) (out.activationBlockers ?: [])).isEmpty() || !(out.ruleHash instanceof String)) return null
+return editorCheckReceipt(rule, out.ruleHash as String)
 }
 Map mcpPutOnHub(Map args) {
 if (settings.haiMcpControl != true) return mcpControlOff()
@@ -1659,7 +1944,8 @@ Map out = editorSubmission(groovy.json.JsonOutput.toJson(body), haiSigningKey(),
 if (out.payload == null) return [error: (((Map) (out.body ?: [:])).message ?: 'the hub refused it') as String]
 Map keptDrafts = editorKeepSent(out.text as String, [drafts: filed('editorDrafts') ?: [], draftSeq: state.editorDraftSeq ?: 0], now(), rule)
 if (keptDrafts != null) { filedPut('editorDrafts', keptDrafts.drafts); state.editorDraftSeq = keptDrafts.draftSeq }
-Map handed = engineDispatchSubmission((Map) out.payload, [canonical: out.text as String, checked: null])
+Map handed = engineDispatchSubmission((Map) out.payload, [canonical: out.text as String,
+checked: editorReceiptClaim(proposal.receipt, haiReceiptKey(), ENGINE_APP_VERSION)])
 Map last = (state.runtimeLastSubmit ?: [:])
 Map e = rtEntry(runtimePlat(), rule.id as String)
 log.info "HAI Engine MCP: an AI assistant put ${rule.name ?: rule.id} on the hub (evidence ${args.evidenceId}): ${handed?.code} ${last.notice ?: ''}"
@@ -1677,7 +1963,7 @@ String q = (query ?: '').trim().toLowerCase()
 String bare = q.replaceFirst(/^[a-z]+:/, '')
 List found = []
 try {
-((Map) (engineInventory().devices ?: [:])).values().each { Object o ->
+((Map) (engineInventory(null, [:], false).devices ?: [:])).values().each { Object o ->
 Map d = o
 String id = ((d.id ?: '') as String).toLowerCase()
 if (id == q || id.replaceFirst(/^[a-z]+:/, '') == bare || ((d.name ?: '') as String).toLowerCase().contains(q)) found << "device: ${d.name}".toString()
@@ -1697,7 +1983,7 @@ Map pp = runtimePlat()
 Map e = rtEntry(pp, id)
 if (e == null || e.state != 'active') return [error: "'${found.row.name}' is not running on the hub, so it cannot be run; start it first".toString()]
 Map r = rtRuleOp(pp, id, 'runNow')
-runtimeAnnounce(pp, true, [id], false)
+runtimeAnnounce(pp, true, [], true)
 log.info "HAI Engine MCP: an AI assistant ran ${found.row.name} (${id}) now: ${r?.ok ? 'done' : (r?.code ?: 'refused')}"
 if (r?.ok != true) return [error: (r?.message ?: r?.code ?: 'the hub refused to run it') as String, ruleId: id]
 Map out = [ruleId: id, name: found.row.name, ran: true]
@@ -1712,7 +1998,7 @@ if (!(want in ['running', 'paused', 'stopped'])) return [error: 'state must be r
 Map found = mcpFindRule(rows, args.ruleId)
 if (found.row == null) return found
 String id = ((Map) found.row).id as String
-Map pp = runtimePlat()
+Map pp = runtimePlat([hold: true])
 Map e = rtEntry(pp, id)
 if (e == null || !(e.state in ['active', 'disabled'])) {
 return [error: "'${found.row.name}' is ${e?.state ?: 'not on the hub'}, so it cannot be started, stopped or paused; the owner finishes it in the editor".toString()]
@@ -1832,7 +2118,7 @@ return [epoch: (state.haiMigrationEpoch ?: 0) as int, key: haiRuleKey()]
 Map haiShadowLights() {
 try {
 if (haiMigrationChild() == null) return null
-Map rules = (rtRegistry(runtimePlat()).rules ?: [:])
+Map rules = (rtRegistry(runtimePlat([hold: true])).rules ?: [:])
 Map live = [:]
 Map migrated = haiMigratedIds()
 ((Map) (state.haiShadowLightsSeen ?: [:])).each { k, v ->
@@ -1858,14 +2144,22 @@ catch (Exception ex) { log.debug "HAI Engine: ${rid} did not say its light again
 }
 Map haiMigratedIds() {
 Map out = [:]
-((Map) (state.migPairs ?: [:])).values().each { Object v ->
+haiPairs().values().each { Object v ->
 if (!(v instanceof Map) || ((Map) v).haiRuleId == null) return
 out.put(((Map) v).haiRuleId as String, ((Map) v).phase == 'switched' ? 'switched' : 'cloned')
 }
 return out
 }
 def haiMigrationChild() {
-return getChildApps()?.find { it.name == MIGRATION_CHILD_NAME }
+if (state.haiMigrationId != null) {
+def c = null
+try { c = getChildAppById(state.haiMigrationId as Long) } catch (Exception e) { c = null }
+if (c != null && c.name == MIGRATION_CHILD_NAME) return c
+}
+def c = getChildApps()?.find { it.name == MIGRATION_CHILD_NAME }
+if (c != null) state.haiMigrationId = c.id
+else if (state.haiMigrationId != null) state.remove('haiMigrationId')
+return c
 }
 @Field static final String CHECKER_CHILD_NAME = 'HAI Checker'
 def checkerChild(boolean fresh = false) {
@@ -1925,18 +2219,25 @@ return rtSignedData(haiRuleKey(), name, value, payload, now(), UUID.randomUUID()
 Map haiMigrationFacts(Boolean pairsOnly = false) {
 if (!pairsOnly && state.haiCodeVersion != ENGINE_APP_VERSION) runIn(1, 'haiCodeCheckSoon', [overwrite: true])
 if (pairsOnly) return [contract: MIGRATION_CONTRACT, pairs: haiMigrationPairs()]
-try { haiApproveNewDevices(true) } catch (Exception e) { log.warn "HAI Engine: new devices not checked: ${e.message}" }
-Map reg = (rtRegistry(runtimePlat()).rules ?: [:])
+if (settings.haiAutoApproveNew != false && state.haiApproveAll != null &&
+!(state.haiNewDevicesAt instanceof Number && now() - (state.haiNewDevicesAt as long) < 60000L)) {
+runIn(1, 'haiApproveNewDevicesSoon', [overwrite: true])
+}
+Map ms = new LinkedHashMap()
+Map tick = [at: now()]
+Closure lap = { String k -> long n = now(); ms.put(k, n - (tick.at as long)); tick.at = n }
+Map fpp = runtimePlat()
+Map reg = (rtRegistry(fpp).rules ?: [:])
 Map lastRuns = [:]
-((List) (((Map) (state.runtimeSummary ?: [:])).rules ?: [])).each { Object o ->
+((List) (runtimeSummaryGet().rules ?: [])).each { Object o ->
 Map r = o
 if (r.lastRunAt != null) lastRuns.put(r.id as String, [lastRunAt: r.lastRunAt, lastRunProblem: r.lastRunProblem])
 }
 Map haiRules = [:]
 reg.each { Object k, Object v ->
 Map e = v
-Object bytes = (e.index instanceof Map) ? ((Map) e.index).bytes : null
-haiRules.put(k as String, [name: e.name as String, state: e.state as String, childId: e.childId as String, bytes: bytes] +
+Map ix = rtIndexStored(fpp, e)
+haiRules.put(k as String, [name: (e.name ?: ix?.name) as String, state: e.state as String, childId: e.childId as String, bytes: ix?.bytes] +
 ((Map) (lastRuns.get(k as String) ?: [:])))
 }
 rtCandidates(runtimePlat()).each { Object co ->
@@ -1944,15 +2245,21 @@ Map c = co
 Map have = haiRules.get(c.ruleId as String)
 if (have == null || have.state == 'removed') haiRules.put(c.ruleId as String, [name: c.name as String, state: 'held'])
 }
+lap('rules')
+Map byId = null
+try { byId = haiAllowedById() } catch (Throwable t) { byId = null }
 List allowed = null
-try { allowed = runtimeAllowList() } catch (Throwable t) { allowed = null }
+try { allowed = byId == null ? null : runtimeAllowList(byId) } catch (Throwable t) { allowed = null }
 List disabledIds = []
 try {
-disabledIds = ((settings.runtimeAllowDevices ?: []) as List).findAll { d -> d != null && d.isDisabled() == true }.collect { it.id.toString() }
+disabledIds = byId == null ? null : byId.values().findAll { d -> d.isDisabled() == true }.collect { it.id.toString() }
 } catch (Throwable t) { disabledIds = null }
+lap('devices')
 Map cache = (state.runtimeRmPaused ?: [:])
 Map listed = haiAppsPaused()
+lap('apps list')
 try { haiMigrationPairsRestore(listed) } catch (Exception e) { log.warn "HAI Engine: migration pairs not restored from a backup: ${e.message}" }
+lap('pairs restore')
 List paused = listed.ok == true ? listed.paused
 : cache.findAll { k, v -> v == true }.keySet().collect { it.toString() }
 List checked = listed.ok == true ? listed.checked : cache.keySet().collect { it.toString() }
@@ -1967,13 +2274,22 @@ if (keep.size() != drafts.size()) { filedPut('editorDrafts', keep); haiInfo "HAI
 keep.each { Object o ->
 Map d = o
 String id = d.rule instanceof Map ? (((Map) d.rule).id as String) : null
-if (id == null || !id.startsWith('rm:')) return
+if (id == null || !id.startsWith('rm:') || d.needsFixing != true) return
 String k = id.substring(3)
 if (!drafted.contains(k)) drafted << k
 if (d.fixReason instanceof String) draftWhy.put(k, d.fixReason)
 }
 } catch (Throwable t) { drafted = []; draftWhy = [:] }
-return [contract: MIGRATION_CONTRACT, pairs: haiMigrationPairs(), paused: paused, checked: checked, stopped: stopped, drafted: drafted, draftWhy: draftWhy, autoApprove: settings.haiAutoApproveNew != false, environment: HAI_ENVIRONMENT,
+lap('drafts')
+try {
+if (listed.ok == true && state.migPairsRestored == true) haiMigrationAdopt(haiRules, listed.checked, paused, stopped, disabled)
+} catch (Exception e) { log.warn "HAI Engine: unpaired clones not adopted: ${e.message}" }
+lap('adopt')
+Map pairsNow = haiMigrationPairs()
+List goneNotes = []
+try { goneNotes = haiGoneNotes(pairsNow, fpp) } catch (Exception e) { log.warn "HAI Engine: notes on deleted Rule Machine rules not built: ${e.message}" }
+lap('pairs')
+return [timing: ms, contract: MIGRATION_CONTRACT, pairs: pairsNow, goneNotes: goneNotes, paused: paused, checked: checked, stopped: stopped, drafted: drafted, draftWhy: draftWhy, autoApprove: settings.haiAutoApproveNew != false, environment: HAI_ENVIRONMENT,
 disabled: disabled, appsComplete: listed.ok == true,
 pausedWhy: listed.ok == true ? null : listed.why, haiRules: haiRules, allowed: allowed,
 limits: [writable: runtimeIdList(settings.runtimeWritableVariables), modeAllowed: settings.runtimeAllowSetMode == true,
@@ -1985,7 +2301,7 @@ try { ip = location.hub?.localIP as String } catch (Exception e) { ip = null }
 return ip ? [ip] : []
 }
 String haiEditorAddress() {
-return state.accessToken ? "/apps/api/${app.id}/editor?access_token=${state.accessToken}&aud=${haiAudienceSecret('editor')}&v=${EDITOR_PAGE_SHA256.take(12)}".toString() : null
+return state.accessToken ? "/apps/api/${app.id}/editor?access_token=${state.accessToken}&aud=${haiAudienceSecret('editor')}&v=${EDITOR_PAGE_SHA256.take(12)}&f=${editorFixedVersion()}".toString() : null
 }
 String haiEditorPageLink() { return haiEditorAddress() }
 Map haiAppsPaused() {
@@ -2032,28 +2348,76 @@ if (!checked.contains(app.id.toString())) return [ok: false, why: "the hub's app
 return [ok: true, paused: paused, stopped: stopped, disabled: disabled, checked: checked]
 }
 Map haiMigrationPairs() {
-Map pairs = (state.migPairs ?: [:])
+Map pairs = haiPairs()
 List gone = (state.runtimeRmGone ?: [])
 if (gone.isEmpty() || pairs.isEmpty()) return pairs
 Map pp = runtimePlat()
-Map keep = pairs.findAll { k, v ->
+Closure keepOf = { Map all -> all.findAll { k, v ->
 Map p = v
 if (!gone.contains((p.rmId ?: k) as String)) return true
 Map e = p.haiRuleId == null ? null : rtEntry(pp, p.haiRuleId as String)
 return e != null && e.state != 'removed'
+} }
+if (((Map) keepOf(pairs)).size() == pairs.size()) return pairs
+Map after = haiPairsUpdate('dropping pairs whose rules are both gone') { Map all -> keepOf(all) }
+if (after != null) haiAnnounceSwitched()
+return after ?: pairs
 }
-if (keep.size() != pairs.size()) { state.migPairs = keep; haiAnnounceSwitched() }
-return keep
+int haiMigrationAdopt(Map haiRules, List checked, List paused, List stopped, List disabled) {
+Set rmIds = ((checked ?: []) as List).collect { it.toString() } as Set
+Map found = [:]
+haiRules.each { Object k, Object v ->
+String id = k as String
+Map h = v
+if (!id.startsWith('rm:') || h == null || h.state == 'removed' || h.state == 'held') return
+String rmId = id.substring(3)
+if (!rmIds.contains(rmId)) return
+found.put(rmId, h)
+}
+if (found.isEmpty()) return 0
+Map add = [:]
+Closure missing = { Map pairs ->
+Set ledgerHai = pairs.values().findAll { it instanceof Map }.collect { ((Map) it).haiRuleId as String } as Set
+Map a = [:]
+found.each { String rmId, Map h ->
+if (pairs.containsKey(rmId) || ledgerHai.contains(('rm:' + rmId).toString())) return
+boolean rmOff = [paused, stopped, disabled].any { List l -> ((l ?: []) as List).collect { it.toString() }.contains(rmId) }
+a.put(rmId, [rmId: rmId, rmName: h.name as String, haiRuleId: ('rm:' + rmId).toString(),
+phase: rmOff && h.state == 'active' ? 'switched' : 'cloned', adoptedAt: now()])
+}
+return a
+}
+if (((Map) missing(haiPairs())).isEmpty()) return 0
+Map done = haiPairsUpdate('pairing unpaired clones') { Map all -> add.putAll((Map) missing(all)); add ? all + add : all }
+if (done == null || add.isEmpty()) return 0
+haiAnnounceSwitched()
+haiInfo "HAI Engine: paired ${add.size()} HAI clone${add.size() == 1 ? '' : 's'} that had no migration pairing: " +
+add.values().collect { "${((Map) it).rmName ?: ((Map) it).rmId} (${((Map) it).phase})" }.join(', ')
+return add.size()
 }
 void haiMigrationForget(String ruleId) {
-Map pairs = (state.migPairs ?: [:])
-Map keep = pairs.findAll { k, v -> ((Map) v).haiRuleId != ruleId || ((Map) v).phase == 'switched' }
-if (keep.size() != pairs.size()) { state.migPairs = keep; haiAnnounceSwitched() }
+if (!haiPairs().values().any { it instanceof Map && ((Map) it).haiRuleId == ruleId && ((Map) it).phase != 'switched' }) return
+Map after = haiPairsUpdate("forgetting the pairing of ${ruleId}".toString()) { Map all ->
+all.findAll { k, v -> ((Map) v).haiRuleId != ruleId || ((Map) v).phase == 'switched' }
+}
+if (after != null) haiAnnounceSwitched()
 }
 void haiAutomationMapSeen(Object seen) { state.haiAmSeen = seen == true }
-void haiMigrationRecord(Map pairs, String rmId = null, Boolean rmPaused = null) {
+void haiMigrationRecord(Map pairs, String rmId = null, Boolean rmPaused = null, Map base = null) {
 HAI_APPS_SEEN.remove(app.id as String)
-if (pairs != null) { state.migPairs = pairs; haiAnnounceSwitched() }
+if (pairs != null) {
+Map after
+if (base == null) after = haiPairsUpdate('a migration step') { Map all -> new LinkedHashMap(pairs) }
+else {
+Set keys = new LinkedHashSet(pairs.keySet()*.toString()); keys.addAll(base.keySet()*.toString())
+List changed = keys.findAll { String k -> pairs.get(k) != base.get(k) } as List
+after = changed.isEmpty() ? null : haiPairsUpdate('a migration step') { Map all ->
+changed.each { String k -> if (pairs.containsKey(k)) all.put(k, pairs.get(k)) else all.remove(k) }
+all
+}
+}
+if (after != null) haiAnnounceSwitched()
+}
 if (pairs != null && state.migPairsRestored != true) state.migPairsRestored = true
 if (rmId != null && rmPaused != null) {
 Map seen = new LinkedHashMap((Map) (state.runtimeRmPaused ?: [:]))
@@ -2061,9 +2425,27 @@ seen.put(rmId, rmPaused)
 state.runtimeRmPaused = seen
 }
 }
+boolean haiShadowWatchOf(String ruleId) {
+if (ruleId == null) return false
+return haiPairs().values().any { Object v ->
+v instanceof Map && ((Map) v).haiRuleId == ruleId && ((Map) v).watch == true && ((Map) v).phase != 'switched'
+}
+}
+void haiShadowWatchMark(String ruleId, boolean on) {
+haiPairsUpdate("the watch mark of ${ruleId}".toString()) { Map all ->
+Map pairs = new LinkedHashMap(all)
+all.each { Object k, Object v ->
+if (!(v instanceof Map) || ((Map) v).haiRuleId != ruleId) return
+Map p = new LinkedHashMap((Map) v)
+if (on && p.watch != true) { p.watch = true; pairs.put(k, p) }
+if (!on && p.containsKey('watch')) { p.remove('watch'); pairs.put(k, p) }
+}
+pairs
+}
+}
 Map haiSwitchedPairs() {
 Map out = [:]
-((Map) (state.migPairs ?: [:])).each { Object k, Object v ->
+haiPairs().each { Object k, Object v ->
 Map p = v
 if (p?.phase == 'switched' && p.haiRuleId != null) out.put(((p.rmId ?: k) as String), p.haiRuleId as String)
 }
@@ -2079,9 +2461,37 @@ sendLocationEvent(name: RT_SWITCHED_EVENT, value: 'switched', isStateChange: tru
 data: haiSignedData(RT_SWITCHED_EVENT, 'switched', [pairs: now]),
 descriptionText: "HAI: ${now.size()} Rule Machine rule${now.size() == 1 ? '' : 's'} switched over".toString())
 }
+Map haiPairs() {
+Object p = filed('migPairs')
+if (p instanceof Map && !((Map) p).isEmpty() && state.migPairsKnown != true) state.migPairsKnown = true
+return p instanceof Map ? p : [:]
+}
+void haiPairsPut(Map pairs) {
+filedPut('migPairs', pairs ?: [:])
+if (pairs) state.migPairsKnown = true
+}
+Map haiPairsUpdate(String why, Closure change) {
+boolean held = false
+try {
+held = ENGINE_PAIRS_LOCK.tryAcquire(10L, java.util.concurrent.TimeUnit.SECONDS)
+if (!held) { log.warn "HAI Engine: the migration ledger was busy for 10 s; ${why} not recorded"; return null }
+Map cur = new LinkedHashMap(haiPairs())
+if (ENGINE_FILED_FAILED.containsKey("${app.id}:migPairs".toString())) {
+log.warn "HAI Engine: the migration ledger could not be read; ${why} not recorded, so nothing is lost"
+return null
+}
+Map next = change.call(new LinkedHashMap(cur))
+if (next == null || next == cur) return cur
+haiPairsPut(next)
+return next
+} finally {
+if (held) ENGINE_PAIRS_LOCK.release()
+}
+}
 List haiMigrationRenames(Map doc) {
 List out = []
 Map refs = (doc?.refs ?: [:])
+Map byId = haiAllowedById()
 Set seen = [] as Set
 List cmds = []
 haiCollectCommands(doc?.actions, cmds)
@@ -2091,7 +2501,7 @@ Map r = refs.get(key)
 if (r?.kind != 'device' || !(a.command instanceof String)) return
 String k = "${r.id}:${a.command}".toString()
 if (!seen.add(k)) return
-def d = ((settings.runtimeAllowDevices ?: []) as List).find { it?.id?.toString() == rtBareId(r.id) }
+def d = byId.get(rtBareId(r.id) as String)
 if (d == null || d.hasCommand(a.command as String)) return
 List names = (d.supportedCommands ?: []).collect { it.name as String }
 String from = a.command as String
@@ -2128,7 +2538,7 @@ if (out.ok) runIn(1, 'haiReconcileSoon', [overwrite: false, data: [ids: [c.ruleI
 else if (out.code != 'STAGE_UNCONFIRMED') {
 try { rtCandidateHeld(pp, cand.id, out) } catch (Exception ex) { log.warn "HAI Runtime: hold reason not kept: ${ex.message}" }
 }
-return out.ok || out.code == 'STAGE_UNCONFIRMED' ? [ok: true] : [ok: false, message: out.message as String]
+return out.ok ? [ok: true] : out.code == 'STAGE_UNCONFIRMED' ? [ok: true, unconfirmed: true] : [ok: false, message: out.message as String]
 }
 Map r = rtRuleOp(pp, c.ruleId as String, c.op as String)
 if (c.op == 'remove' && r?.ok) {
@@ -2146,8 +2556,8 @@ return r
 dryRun: { Map c ->
 Map pp = runtimePlat()
 Map e = rtEntry(pp, c.ruleId as String)
-Map doc = null
-if (e != null && e.state != 'removed' && runtimeChild(e.childId) != null) {
+Map doc = e != null && e.state != 'removed' ? haiCachedLiveDoc(e) : null
+if (doc == null && e != null && e.state != 'removed' && runtimeChild(e.childId) != null) {
 try { doc = ((Map) runtimeChildCall(e.childId, 'haiRuntimeState', []))?.doc } catch (Exception ex) { doc = null }
 }
 if (doc == null) doc = ((Map) rtCandidates(pp).reverse().find { ((Map) it).ruleId == c.ruleId })?.doc
@@ -2162,8 +2572,10 @@ activateStopped: { Map c ->
 Map pp = runtimePlat()
 Map cand = rtCandidate(pp, c.candidateId)
 String rid = cand?.ruleId as String
+if (c.watch == true && rid) haiShadowWatchMark(rid, true)
 Map out = rtActivateAuto(pp, c.candidateId, true)
 boolean unconfirmed = out.code == 'STAGE_UNCONFIRMED' || (out.ok && out.committed != true)
+if (c.watch == true && rid && !out.ok && !unconfirmed) haiShadowWatchMark(rid, false)
 if ((out.ok || unconfirmed) && rid) runIn(1, 'haiReconcileSoon', [overwrite: false, data: [ids: [rid]]])
 if (out.ok && !unconfirmed) return [ok: true]
 if (unconfirmed) return [ok: false, unconfirmed: true, code: (out.code ?: 'COMMIT_PENDING') as String]
@@ -2216,6 +2628,11 @@ return r instanceof Map ? r : [ok: true]
 def editorStateGet() {
 if (!haiAudienceOk('/editor/api/state')) return haiRefuse('/editor/api/state')
 haiCodeCheck()
+Map job = (params?.boot as String) == '1' ? state.edDelJob : null
+if (job?.state == 'running') {
+if (now() - ((job.lastStepAt ?: 0L) as long) > 180000L) runIn(1, 'editorDeleteManyStep', [overwrite: true])
+return editorJson(200, groovy.json.JsonOutput.toJson([ok: true, deleteJob: editorDeleteJobView(job)]))
+}
 editorRespond('state') }
 def editorFixedGet() {
 if (!haiAudienceOk('/editor/api/fixed')) return haiRefuse('/editor/api/fixed')
@@ -2265,7 +2682,7 @@ return editorJson(status, groovy.json.JsonOutput.toJson(out))
 Map editorRunStepNo(String code, String message) { return [ok: false, error: code, message: message] }
 Map editorRunStep(Map doc, List ids) {
 Map held = [:]
-((settings.runtimeAllowDevices ?: []) as List).each { d -> if (d != null && ids.contains("dev:${d.id}".toString())) held.put("dev:${d.id}".toString(), d) }
+haiAllowedById(ids.collect { rtBareId(it as String) }).each { String id, d -> if (ids.contains("dev:${id}".toString())) held.put("dev:${id}".toString(), d) }
 Map refs = doc.refs
 String bad = ids.find { !held.containsKey(it) }
 if (bad != null) return editorRunStepNo('DEVICE_NOT_SELECTED', "Device ${bad} is not selected for HAI.".toString())
@@ -2333,23 +2750,46 @@ if (!haiAudienceOk('/editor/api/active')) return haiRefuse('/editor/api/active')
 Map out
 try {
 String id = endpointParam(params?.id)
-Map pp = runtimePlat()
+boolean withCheck = (params?.withCheck as String) in ['1', 'true']
+Map pp = runtimePlat([hold: true])
 Map e = id == null ? null : rtEntry(pp, id)
 Map held = id != null && (e == null || e.state == 'removed') ? rtHeldCandidate(pp, id) : null
+Map inv
 if (held != null) {
-out = editorFreshNames(editorHeldView(id, held), engineInventory(editorDocDeviceIds((Map) held.doc)))
+inv = engineInventory(editorDocDeviceIds((Map) held.doc), held.doc, withCheck)
+out = editorFreshNames(editorHeldView(id, held), inv)
 } else {
 Map child = null
-if (e != null && runtimeChild(e.childId) != null) {
+Map cachedDoc = e == null ? null : haiCachedLiveDoc(e)
+if (cachedDoc != null) {
+child = [doc: cachedDoc, epoch: e.epoch, ruleHash: e.ruleHash, paused: ((List) (state.runtimePaused ?: [])).contains(e.ruleId)]
+} else if (e != null && runtimeChild(e.childId) != null) {
 try { child = runtimeChildCall(e.childId, 'haiRuntimeState', []) } catch (Exception ex) { child = null }
+if (child?.doc instanceof Map) haiCacheLiveDoc(e, child)
 }
-out = editorActiveView(id, e, child, engineInventory(editorDocDeviceIds(child?.doc)))
+inv = engineInventory(editorDocDeviceIds(child?.doc), child?.doc instanceof Map ? child.doc : [:], withCheck)
+out = editorActiveView(id, e, child, inv)
 }
+if (withCheck) editorActiveAddCheck(out, inv)
 } catch (Exception ex) {
 log.warn "HAI Engine editor: active failed: ${ex.message}"
 out = [status: 500, body: [ok: false, error: 'INTERNAL', message: 'The hub could not read the running version.']]
 }
 return editorJson(out.status as int, groovy.json.JsonOutput.toJson(out.body))
+}
+void editorActiveAddCheck(Map out, Map inv) {
+Map body = out?.status == 200 && out.body instanceof Map ? out.body : null
+if (body == null || body.stale == true || !(body.rule instanceof Map)) return
+Map rule = body.rule
+Map own = haiRuleOwnVariables(rule)
+if (own != null) inv.ruleVariables = own
+Map options = engineOpts([withCheck: true])
+options.checker = { Map r -> checkerCall(r) }
+Map c = editorApi('check', [body: [rule: rule], params: [:]], [drafts: [], proposals: [], proposalRules: []], inv, options)
+if (c?.status != 200 || !(c.body instanceof Map)) return
+Map checked = c.body
+if (c.receiptable == true && c.rule instanceof Map) checked.receipt = editorCheckReceipt((Map) c.rule, checked.ruleHash as String)
+body.check = checked
 }
 def editorUsesGet() {
 if (!haiAudienceOk('/editor/api/uses')) return haiRefuse('/editor/api/uses')
@@ -2432,7 +2872,7 @@ Map pp = runtimePlat()
 Map reg = (rtRegistry(pp).rules ?: [:])
 List live = reg.values().findAll { it instanceof Map && ((Map) it).state in ['active', 'disabled'] }.sort { ((Map) it).ruleId as String }
 List paused = (state.runtimePaused ?: [])
-Map pairs = (state.migPairs ?: [:])
+Map pairs = haiPairs()
 String stamp = rtBackupStamp(live, paused, [drafts: haiBackupDraftsMark() ?: '', pairs: pairs])
 if (!force && stamp == state.haiBackupPrint) return [ok: true, written: false, message: 'No rule or draft on the hub changed since the last backup.']
 List rules = []
@@ -2474,7 +2914,7 @@ return t == null ? null : "${t.length()}:${t.hashCode()}".toString()
 }
 void haiMigrationPairsRestore(Map listed) {
 if (state.migPairsRestored == true) return
-Map have = (state.migPairs ?: [:])
+Map have = haiPairs()
 String from = state.migPairsRestoreFrom as String
 if (!have.isEmpty() && from == null) { state.migPairsRestored = true; return }
 if (listed?.ok != true) return
@@ -2498,7 +2938,8 @@ Map got = rtBackupPairsResolving(((Map) file).migPairs, listed.checked, hai)
 Map add = ((Map) got.pairs).findAll { k, v -> !have.containsKey(k) }
 if (add.isEmpty() && from == null) continue
 if (!add.isEmpty()) {
-state.migPairs = new LinkedHashMap(have) + add
+Map restored = haiPairsUpdate('restoring pairs from a backup', { Map all -> all + add.findAll { k, v -> !all.containsKey(k) } })
+if (restored == null) return
 haiAnnounceSwitched()
 haiInfo "HAI Engine: ${add.size()} migration pair${add.size() == 1 ? '' : 's'} restored from ${b.name}" +
 "${got.dropped ? "; ${got.dropped} wait for a rule of the pair to be on the hub" : ''}"
@@ -2667,7 +3108,7 @@ try { return s.contains('%') ? URLDecoder.decode(s, 'UTF-8') : s } catch (Except
 def endpointRespond(Map p) {
 Map out
 try {
-out = editorEndpoint(p, haiSigningKey(), now(), state.runtimeSummary)
+out = editorEndpoint(p, haiSigningKey(), now(), runtimeSummaryGet())
 if (out.payload != null) {
 Map receipt = engineDispatchSubmission((Map) out.payload)
 haiDebug "HAI Engine: end point ${((Map) out.payload).op} ${((Map) out.payload).ruleId}: ${receipt?.ok ? 'done' : (receipt?.notice ?: receipt?.code)}"
@@ -2691,6 +3132,12 @@ if (!haiAudienceOk('/editor/api/delete')) return haiRefuse('/editor/api/delete')
 editorRespond('delete') }
 @Field static final int ED_DEL_STEP = 4
 @Field static final int ED_DEL_MAX = 500
+@Field static final long ED_DEL_KEEP_MS = 3600000L
+void editorDeleteJobExpire() {
+Map job = state.edDelJob instanceof Map ? state.edDelJob : null
+if (job == null || job.state == 'running') return
+if (now() - ((job.endedAt ?: job.lastStepAt ?: 0L) as long) > ED_DEL_KEEP_MS) state.remove('edDelJob')
+}
 def editorDeleteManyPost() {
 if (!haiAudienceOk('/editor/api/delete-many')) return haiRefuse('/editor/api/delete-many')
 Map body = null
@@ -2840,7 +3287,7 @@ outcome.message = ('The AI\'s rule did not pass HAI\'s checks, even after one co
 'marked Needs fixing, with the steps to fix marked in red.').toString()
 outcome.needsFixing = true
 }
-Map amendment = filed('engineAmendment')
+Map amendment = working ? null : filed('engineAmendment')
 Map body = [ok: true, working: working, status: state.engineStatus,
 outcome: outcome, draftId: saved?.draftId, draftAt: saved?.draftAt,
 basedOn: amendment?.basedOn,
@@ -2874,9 +3321,15 @@ String raw = null
 if (route in ['check', 'save', 'delete', 'export', 'import']) {
 raw = haiBody()
 }
+List ruleDrafts = route == 'rule' ? (filed('editorDrafts') ?: []) : null
+boolean draftOnly = ruleDrafts != null && params?.id instanceof String && ruleDrafts.any { it instanceof Map && ((Map) it).id == params.id }
 Map store = route == 'state' ?
 [drafts: filed('editorDrafts') ?: [], draftSeq: state.editorDraftSeq ?: 0, proposals: [], proposalRules: [], outcome: null] :
-route in ['rule', 'save', 'delete'] ?
+draftOnly ? [drafts: ruleDrafts, draftSeq: state.editorDraftSeq ?: 0, proposals: [], proposalRules: [], outcome: null] :
+route == 'rule' ?
+[drafts: ruleDrafts, draftSeq: state.editorDraftSeq ?: 0,
+proposals: filed('proposals') ?: [], proposalRules: filed('proposalRules') ?: [], outcome: filed('engineOutcome')] :
+route in ['save', 'delete'] ?
 [drafts: filed('editorDrafts') ?: [], draftSeq: state.editorDraftSeq ?: 0,
 proposals: filed('proposals') ?: [], proposalRules: filed('proposalRules') ?: [], outcome: filed('engineOutcome')] :
 [drafts: [], draftSeq: state.editorDraftSeq ?: 0, proposals: [], proposalRules: [], outcome: null]
@@ -2924,7 +3377,7 @@ migrated: route == 'state' ? haiMigratedIds() : null,
 reportUrl: HAI_REPORT_URL,
 endpointAud: haiAudienceSecret('endpoint'),
 everyday: route == 'state' ? haiEverydayLevels() + (settings.everydayWeatherDevice != null ? [weatherDevice: "dev:${settings.everydayWeatherDevice.id}".toString()] : [:]) : null,
-runtime: state.runtimeSummary, runtimeAt: state.runtimeSummaryAt,
+runtime: runtimeSummaryGet(), runtimeAt: state.runtimeSummaryAt,
 runtimeCheckedAt: state.runtimeCheckedAt, now: now(),
 line: recent?.line, lineNote: recent?.note, held: held, since: recent != null ? params?.since : null,
 canSend: true,
@@ -2974,9 +3427,14 @@ data: groovy.json.JsonOutput.toJson([ok: false, error: 'TOO_LARGE_FOR_CLOUD', me
 }
 Map editorCheckReceipt(Map doc, String ruleHash = null) {
 try {
-Map pp = runtimePlat()
+Map pp = runtimePlat([hold: true])
 Map inv = rtWithRuleVariables(runtimeCheckedInventory(pp, doc), [doc])
-return editorReceipt(haiReceiptKey(), ruleHash ?: jsonHash(doc, SCHEMA_DEFAULTS), rtInventoryVersion(inv), ENGINE_APP_VERSION)
+Map e = doc?.id instanceof String ? rtEntry(pp, doc.id as String) : null
+boolean onHub = e != null && e.state in ['active', 'disabled', 'staging']
+Map idx = onHub ? rtIndex(pp, e) : null
+if (onHub && idx?.bytes == null) return null
+if (!((List) rtLimitRefusals(pp, doc, doc?.id as String, onHub ? (idx.bytes as int) : 0).refusals).isEmpty()) return null
+return editorReceipt(haiReceiptKey(), ruleHash ?: jsonHash(doc, SCHEMA_DEFAULTS), rtReceiptVersion(pp, inv), ENGINE_APP_VERSION)
 } catch (Exception e) {
 log.warn "HAI Engine editor: no check receipt (${e.message})"
 return null
@@ -2989,11 +3447,12 @@ return HAI_ENVIRONMENT == 'PRODUCTION' ? '' : " (${HAI_ENVIRONMENT})".toString()
 def uninstalled() {
 unschedule()
 try {
-List ids = ((Map) (state.migPairs ?: [:])).findAll { k, v -> v instanceof Map && (((Map) v).phase == 'switched') && ((Map) v).rmWasPaused != true }
+List ids = haiPairs().findAll { k, v -> v instanceof Map && (((Map) v).phase == 'switched') && ((Map) v).rmWasPaused != true }
 .collect { k, v -> k as String }
 if (ids) { RMUtils.sendAction(ids, 'resumeRule', app.label, '5.0'); haiInfo "HAI Engine: resumed ${ids.size()} Rule Machine rule(s) whose HAI copy is being removed" }
 } catch (Exception e) { log.warn "HAI Engine: Rule Machine rules switched over to HAI could not be resumed (${e.message}); resume them in Rule Machine" }
 ENGINE_FILED.each { String n -> try { deleteHubFile(engineFiledFile(n)) } catch (Exception ignored) { } }
+RT_COLD_KEYS.each { String n -> try { deleteHubFile(runtimeColdFile(n)) } catch (Exception ignored) { } }
 getChildApps()?.each { deleteChildApp(it.id) }
 CHANNEL_FILES.each { String n -> try { deleteHubFile(n) } catch (Exception ignored) { } }
 haiInfo "HAI Engine: removed its File Manager files (${CHANNEL_FILES.join(', ')}); rule backups were kept"
@@ -3036,7 +3495,10 @@ List staging = ((Map) rtRegistry(runtimePlat()).rules).values().findAll { ((Map)
 if (staging) runIn(5, 'haiReconcileSoon', [overwrite: true, data: [ids: staging]])
 } catch (Exception e) { log.warn "HAI Runtime: pending reconciles not re-armed (${e.message})" }
 if (state.runtimeAutoQueue) runIn(5, 'haiAutoActivateQueued', [overwrite: true])
+try { rtIndexMoveOut(runtimePlat()) } catch (Exception e) { log.warn "HAI Runtime: the registry was not slimmed yet (${e.message}); the watchdog tries again" }
 runIn(8, 'haiWriteAmStateNow')
+runIn(30, 'haiSpareFill', [overwrite: true])
+if (rtSumHeld() == null) runtimeSummaryWarm(10)
 subscribe(location, 'systemStart', 'haiSystemStart')
 haiSigningKey()
 subscribe(location, 'haiRuleSubmit', 'haiRuleSubmit')
@@ -3211,14 +3673,23 @@ result = [ok: kept.kept > 0, activated: kept.activated, already: kept.already, p
 stopped: e?.state == 'disabled', notice: kept.notice]
 } else {
 String op = [pause: 'pause', resume: 'resume', stop: 'disable', start: 'enable', remove: 'remove', runNow: 'runNow'].get(chk.op)
-Map r = op == 'remove' && chk.rule == 'stopFirst' ? rtRemoveStoppingFirst(pp, chk.ruleId as String)
+boolean stopFirst = op == 'remove' && chk.rule == 'stopFirst'
+Map r
+if (op == 'remove' && rtRemoveDefers(rtEntry(pp, chk.ruleId as String), stopFirst)) {
+runIn(1, 'haiRemoveLater', [overwrite: false, data: [ruleId: chk.ruleId as String, stopFirst: stopFirst, sig: chk.sig, sentAt: chk.sentAt]])
+r = [ok: true, pending: true]
+} else {
+r = stopFirst ? rtRemoveStoppingFirst(pp, chk.ruleId as String)
 : op != null ? rtRuleOp(pp, chk.ruleId as String, op) : rtEndpointOp(pp, chk.op as String, chk.ruleId as String, chk.rule as String)
+}
 if (op == null) haiDebug "HAI Runtime: end point ${chk.op} ${chk.ruleId}: ${r?.ok ? 'done' : (r?.code ?: 'refused')}"
-result = [ok: r?.ok == true, notice: r?.ok ? 'done' : (r?.message ?: r?.code ?: 'refused')]
+result = [ok: r?.ok == true, notice: r?.pending == true ? 'deleting' : r?.ok ? 'done' : (r?.message ?: r?.code ?: 'refused')]
+if (r?.pending == true) result.pending = true
 }
 state.runtimeLastSubmit = rtSubmitRecord(null, chk.ruleId as String,
 result + [op: chk.op, at: now()], [sig: chk.sig, sentAt: chk.sentAt])
 if (chk.op == 'run') runtimeSummaryPatch(pp, chk.ruleId as String)
+else if (result.pending == true) runtimeAnnounce(pp, true, [], true)
 else runtimeAnnounce(pp, true, [chk.ruleId as String], false)
 state.remove('runtimeSubmitNow')
 if (timing != null && chk.op == 'run') {
@@ -3230,6 +3701,48 @@ log.info "HAI runtime put-on-hub timings (ms): ${t.collect { k, v -> "${k}=${v}"
 }
 return [ok: result.ok == true, code: result.ok == true ? 'ACCEPTED' : 'REFUSED', ruleId: chk.ruleId,
 sentAt: chk.sentAt, op: chk.op, accepted: true, notice: result.notice]
+}
+def haiRemoveLater(Map data) {
+String ruleId = data?.ruleId as String
+if (!ruleId) return
+boolean stopFirst = data?.stopFirst == true
+Map timing = null
+if (HAI_ENVIRONMENT == 'DEV' && haiDiagnosticsActive()) timing = [_from: now(), _last: now()]
+Map pp = runtimePlat([hold: true, timing: timing])
+Map r
+try { r = stopFirst ? rtRemoveStoppingFirst(pp, ruleId) : rtRuleOp(pp, ruleId, 'remove') }
+catch (Exception e) { r = [ok: false, code: 'FAILED', message: (e.message ?: e.toString()) as String] }
+boolean ok = r?.ok == true
+String why = ok ? null : ((r?.message ?: r?.code ?: 'the hub refused') as String)
+if (data?.orphanOf != null) {
+if (ok) haiInfo "HAI Migration: the stopped copy ${ruleId} of deleted Rule Machine rule ${data.orphanOf} was removed"
+else {
+log.warn "HAI Migration: the stopped copy ${ruleId} of deleted Rule Machine rule ${data.orphanOf} was not removed: ${why}"
+state.runtimeOrphans = ((List) (state.runtimeOrphans ?: [])).collect { Object o ->
+((Map) o).ruleId == ruleId ? ((Map) o) + [failed: why.take(120)] : o
+}
+}
+}
+if (ok) {
+if (((Map) state.runtimeRemoveFailure)?.ruleId == ruleId) state.remove('runtimeRemoveFailure')
+} else {
+log.warn "HAI Runtime: rule ${ruleId} was not deleted: ${why}"
+try { rtLog(pp, [what: 'removeFailed', ruleId: ruleId, note: why.take(200)]) } catch (Exception e) { log.warn "HAI Runtime: delete failure not logged: ${e.message}" }
+state.runtimeRemoveFailure = [ruleId: ruleId, message: "It was not deleted: ${why}".toString(), at: now()]
+}
+Map last = state.runtimeLastSubmit
+if (last?.sig != null && data?.sig != null && (last.sig as String) == (data.sig as String)) {
+state.runtimeLastSubmit = rtSubmitRecord(last, ruleId, [ok: ok, pending: false, notice: ok ? 'done' : why, at: now()],
+[sig: data.sig, sentAt: data.sentAt])
+}
+try { runtimeAnnounce(pp, true, ok ? [] : [ruleId], false) } catch (Exception e) { log.warn "HAI Runtime: summary not announced: ${e.message}" }
+if (timing != null) {
+rtpMark(pp, 'announce')
+Map t = new LinkedHashMap(timing)
+long total = now() - (t.remove('_from') as long)
+t.remove('_last')
+log.info "HAI runtime delete timings (ms) ${ruleId}: ${t.collect { k, v -> "${k}=${v}" }.join(', ')}, total=${total}, ${ok ? 'deleted' : 'failed'}"
+}
 }
 @Field static final java.util.concurrent.ConcurrentHashMap HAI_API_REFUSED = new java.util.concurrent.ConcurrentHashMap()
 @Field static final java.util.concurrent.ConcurrentHashMap HAI_API_SEEN = new java.util.concurrent.ConcurrentHashMap()
@@ -3279,7 +3792,7 @@ Map c = co
 if (c.kind == 'alsoUsed') return
 log.warn "HAI Runtime: ${cand0?.ruleId ?: candidateId} - ${c.message}"
 }
-Map cand = rtCandidate(pp, candidateId)
+Map cand = cand0 ?: rtCandidate(pp, candidateId)
 state.runtimeLastActivation = [ruleId: cand?.ruleId, ok: out.ok || out.code == 'STAGE_UNCONFIRMED', code: out.code,
 message: out.message, claimId: out.claimId, challengeId: out.challengeId,
 activatedAt: now()]
@@ -3378,6 +3891,7 @@ List all = ((Map) rtRegistry(pp).rules).keySet().collect { it as String }
 try { runtimeAnnounce(pp, false, ids ?: all) } catch (Exception e) { log.warn "HAI Runtime: summary not announced: ${e.message}" }
 }
 def haiWatchdog() {
+long entered = now()
 haiCodeCheck()
 if (state.runtimeWatchdogBusy == true) {
 state.runtimeWatchdogSkipped = ((state.runtimeWatchdogSkipped ?: 0) as int) + 1
@@ -3385,7 +3899,7 @@ return
 }
 state.runtimeWatchdogBusy = true
 try {
-haiWatchdogTick()
+haiWatchdogTick(entered)
 } finally {
 state.runtimeWatchdogBusy = false
 }
@@ -3398,9 +3912,10 @@ int round = ((data?.round ?: 1) as int)
 Map pp = runtimePlat([hold: true, budgetMs: RT_WATCHDOG_BUDGET_MS])
 pp.deferredOnly = { Object u -> true }
 Map wd = rtWatchdog(pp)
+if (wd?.lastWatchdogAt != null) state.runtimeWatchdogAt = wd.lastWatchdogAt
 Map lights = wd.lights
 rtReconcileAll(pp, lights, lights.keySet().collect { it as String })
-Map cache = (state.rtSumRows ?: [:])
+Map cache = (rtSumHeld()?.marks ?: [:])
 List moved = lights.findAll { k, v -> ((Map) cache.get(k as String))?.mark != ((Map) v).mark }.keySet().collect { it as String }
 if (moved) { try { runtimeAnnounce(pp, false, moved, false, lights) } catch (Exception e) { log.warn "HAI Runtime: summary not announced: ${e.message}" } }
 haiWatchdogContinue(wd, round)
@@ -3412,33 +3927,72 @@ void haiWatchdogContinue(Map wd, int round) {
 if (((List) (wd?.deferred ?: [])).isEmpty() || round >= RT_WATCHDOG_MORE_MAX) return
 runIn(3, 'haiWatchdogMore', [overwrite: true, data: [round: round + 1]])
 }
-void haiWatchdogTick() {
+void haiWatchdogTick(long entered = 0L) {
+long t0 = entered > 0L ? entered : now()
+Map steps = new LinkedHashMap()
+long mark0 = t0
+Closure step = { String name -> long t = now(); steps.put(name, ((steps.get(name) ?: 0L) as long) + (t - mark0)); mark0 = t }
+step('entry')
 Map pp = runtimePlat([hold: true, budgetMs: RT_WATCHDOG_BUDGET_MS])
 Map wd = rtWatchdog(pp)
+step('body')
+if (wd?.lastWatchdogAt != null) state.runtimeWatchdogAt = wd.lastWatchdogAt
 Map lights = wd.lights
 haiWatchdogContinue(wd, 0)
 rtReconcileAll(pp, lights)
+step('reconcile')
 runtimeSettleAwait(pp)
 runtimeRmPausedPoll(pp)
+editorDeleteJobExpire()
+step('rmPaused')
 try { haiAnnounceSwitched() } catch (Exception e) { log.warn "HAI Runtime: switch-overs not announced: ${e.message}" }
+step('switched')
 runtimeWriteAmState(pp)
-if (rtpCall(pp, 'overBudget', null) != true) runtimeRefreshEditorLinks()
+step('amState')
+if (rtpCall(pp, 'overBudget', null) != true) runtimeRefreshEditorLinks(pp)
+step('links')
 String mark = rtAnnounceMark(pp, lights, state.runtimeLastSubmit)
-boolean fresh = now() - ((state.runtimeAnnouncedAt ?: 0L) as long) < 900000L
+boolean fresh = now() - ((state.runtimeAnnouncedAt ?: 0L) as long) < RT_SUMMARY_BACKSTOP_MS
 if (mark == state.runtimeAnnounceMark && fresh && rtpCall(pp, 'overBudget', null) != true &&
-((List) (rtpCall(pp, 'slowChildren', null) ?: [])).isEmpty()) state.runtimeCheckedAt = now()
+((List) (rtpCall(pp, 'slowChildren', null) ?: [])).isEmpty()) state.runtimeCheckedAt = (wd.oldestAnswer ?: now()) as long
+step('mark')
+Map why = [:]
+try {
 if (mark == state.runtimeAnnounceMark && fresh) return
 if (rtpCall(pp, 'overBudget', null) == true) return
+why.announced = state.runtimeAnnounceMark == null ? 'unset' : (mark != state.runtimeAnnounceMark ? 'moved' : 'backstop')
 state.runtimeAnnounceMark = mark
 state.runtimeAnnouncedAt = now()
-Map cache = (state.rtSumRows ?: [:])
+Map cache = (rtSumHeld()?.marks ?: [:])
 List moved = lights.findAll { k, v -> ((Map) cache.get(k as String))?.mark != ((Map) v).mark }.keySet().collect { it as String }
+why.moved = moved.size()
+if (moved) why.movedIds = moved.take(5)
 try { runtimeAnnounce(pp, false, moved, false, lights) } catch (Exception e) { log.warn "HAI Runtime: summary not announced: ${e.message}" }
 if (rtpCall(pp, 'overBudget', null) == true || ((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0) state.remove('runtimeAnnounceMark')
+step('announce')
+} finally {
+runtimeWatchdogTiming(wd, t0, steps, why)
+}
+}
+@Field static final long RT_SUMMARY_BACKSTOP_MS = 3000000L
+void runtimeWatchdogTiming(Map wd, long t0, Map steps, Map why = null) {
+long total = now() - t0
+Map timing = [at: t0, passMs: wd?.passMs, passTotalMs: total, steps: steps]
+if (why) timing.putAll(why)
+state.runtimeWatchdogTiming = timing
+String k = "${app.id}:${RT_WATCHDOG_KEY}".toString()
+Object held = RT_COLD.get(k)
+if (held instanceof Map) {
+Map rec = new LinkedHashMap((Map) held)
+rec.passTotalMs = total
+rec.tailMs = steps
+RT_COLD.put(k, rec)
+}
 }
 void runtimeRmPausedPoll(Map pp) {
-List ids = rtRmPausedIds(pp)
-((Map) (state.migPairs ?: [:])).values().each { Object po ->
+List acting = rtRmPausedIds(pp)
+List ids = new ArrayList(acting)
+haiPairs().values().each { Object po ->
 String id = ((Map) po).rmId as String
 if (id != null && !ids.contains(id)) ids << id
 }
@@ -3447,23 +4001,78 @@ if (seen.keySet().any { !ids.contains(it) }) state.runtimeRmPaused = seen.findAl
 List gone = (state.runtimeRmGone ?: [])
 if (gone.any { !ids.contains(it) }) state.runtimeRmGone = gone.findAll { ids.contains(it) }
 if (ids.isEmpty()) return
+if (acting.isEmpty() && now() - ((state.runtimeRmListAt ?: 0L) as long) < RT_RM_GONE_EVERY_MS) return
+state.runtimeRmListAt = now()
 try { asynchttpGet('haiRmAppsList', [uri: 'http://127.0.0.1:8080/hub2/appsList', contentType: 'application/json', timeout: 20], [ids: ids]) }
 catch (Exception e) { log.warn "HAI Runtime: could not read the hub's app list for Rule Machine pause: ${e.message}" }
 }
+@Field static final long RT_RM_GONE_EVERY_MS = 3600000L
 def haiRmAppsList(resp, Map data) {
 Object body = null
 try { if (resp.status == 200) body = resp.json } catch (Exception e) { body = null }
 Map got = body == null ? [ok: false] : haiAppsPausedFrom(body)
 if (got.ok != true || !((List) got.checked).contains(app.id.toString())) return
 HAI_APPS_SEEN.put(app.id as String, [at: now(), read: got])
-Map read = rtRmListReading((List) (data?.ids ?: []), got, (state.runtimeRmPaused ?: [:]), (state.runtimeRmGone ?: []))
+List goneBefore = (state.runtimeRmGone ?: [])
+Map read = rtRmListReading((List) (data?.ids ?: []), got, (state.runtimeRmPaused ?: [:]), goneBefore)
 List events = read.events
-if ((List) read.gone != (state.runtimeRmGone ?: [])) state.runtimeRmGone = read.gone
+if ((List) read.gone != goneBefore) state.runtimeRmGone = read.gone
+try { haiOrphanCopies(goneBefore, read.gone) } catch (Exception e) { log.warn "HAI Migration: copies of deleted Rule Machine rules not checked: ${e.message}" }
 if ((Map) read.seen != (state.runtimeRmPaused ?: [:])) state.runtimeRmPaused = read.seen
 events.each { Map ev ->
 sendLocationEvent(name: RT_PAUSED_EVENT, value: ev.id, isStateChange: true, displayed: false, data: haiSignedData(RT_PAUSED_EVENT, ev.id, [paused: ev.paused]),
 descriptionText: "Rule Machine rule ${ev.id} ${ev.paused ? 'paused' : 'resumed'}".toString())
 }
+}
+@Field static final int HAI_ORPHANS_KEPT = 5
+void haiOrphanCopies(List goneBefore, List goneNow) {
+List twice = ((List) (goneNow ?: [])).findAll { ((List) (goneBefore ?: [])).contains(it) }
+if (twice.isEmpty()) return
+Map pairs = haiPairs()
+if (pairs.isEmpty()) return
+Map pp = runtimePlat()
+List kept = new ArrayList((List) (state.runtimeOrphans ?: []))
+boolean changed = false
+pairs.each { Object k, Object v ->
+Map p = v
+String rmId = (p?.rmId ?: k) as String
+String ruleId = p?.haiRuleId as String
+if (ruleId == null || !twice.contains(rmId)) return
+if (!(p.phase in [null, 'none', 'cloned'])) return
+Map e = rtEntry(pp, ruleId)
+if (e?.state != 'disabled') return
+if (kept.any { ((Map) it).ruleId == ruleId }) return
+String name = (rtIndexStored(pp, e)?.name ?: ruleId) as String
+kept << [rmId: rmId, rmName: p.rmName, ruleId: ruleId, name: name, at: now()]
+changed = true
+log.info "HAI Migration: Rule Machine rule ${p.rmName ?: rmId} (${rmId}) was deleted, so its stopped HAI copy ${name} (${ruleId}), never switched over, is being removed"
+rtLog(pp, [what: 'orphanCopyRemoved', ruleId: ruleId, rmId: rmId])
+runIn(1, 'haiRemoveLater', [overwrite: false, data: [ruleId: ruleId, stopFirst: false, orphanOf: rmId]])
+}
+if (changed) state.runtimeOrphans = kept.size() > HAI_ORPHANS_KEPT ? new ArrayList(kept.subList(kept.size() - HAI_ORPHANS_KEPT, kept.size())) : kept
+}
+List haiGoneNotes(Map pairs, Map pp) {
+List out = []
+((List) (state.runtimeOrphans ?: [])).each { Object o ->
+Map r = o
+out << (r.failed ? "Rule Machine rule ${r.rmName ?: r.rmId} was deleted. HAI tried to remove its stopped copy ${r.name}, which had " +
+"never been switched over, and could not (${r.failed}); delete it from the editor."
+: "Rule Machine rule ${r.rmName ?: r.rmId} was deleted, so its stopped HAI copy ${r.name}, which had never been " +
+"switched over, was removed ${runtimeClock().call(r.at as long)}.").toString()
+}
+List gone = (state.runtimeRmGone ?: [])
+if (gone.isEmpty()) return out
+pairs.each { Object k, Object v ->
+Map p = v
+String rmId = (p?.rmId ?: k) as String
+if (!gone.contains(rmId) || p.haiRuleId == null || p.phase != 'switched') return
+Map e = rtEntry(pp, p.haiRuleId as String)
+if (e == null || e.state == 'removed') return
+String name = (rtIndexStored(pp, e)?.name ?: p.haiRuleId) as String
+out << ("Rule Machine rule ${p.rmName ?: rmId} has been deleted. Its HAI copy ${name} was switched over and is the live " +
+'rule, so it stays; nothing was removed.').toString()
+}
+return out
 }
 def haiRmStatus(resp, Map data) {
 Boolean paused = null
@@ -3488,7 +4097,7 @@ if (!id) return [line: null, note: null]
 String note
 Map line = null
 try {
-Map pp = runtimePlat()
+Map pp = runtimePlat([hold: true])
 Map e = rtEntry(pp, id)
 if (e == null || e.state == 'removed') note = 'not-in-runtime'
 else if (runtimeChild(e.childId) == null) note = 'no-rule-app'
@@ -3505,8 +4114,10 @@ if (HAI_ENVIRONMENT == 'DEV' && haiDiagnosticsActive()) log.info "HAI editor hai
 return [line: line, note: line != null ? null : (note ?: 'no-line')]
 }
 void runtimeSummaryPatch(Map pp, String ruleId) {
+Map held = rtSumHeld()
+if (held == null) return
 Map e = rtEntry(pp, ruleId)
-Map sum = new LinkedHashMap((Map) (state.runtimeSummary ?: [:]))
+Map sum = new LinkedHashMap((Map) (held.summary ?: [:]))
 List rules = new ArrayList((List) (sum.rules ?: []))
 if (e != null) {
 Map patch = [id: ruleId, state: e.state, version: e.epoch, ruleHash: ((e.ruleHash ?: '') as String).take(12), changedAt: e.updatedAt]
@@ -3516,12 +4127,82 @@ else rules.add(0, patch + [name: runtimeRuleName(e)])
 }
 sum.rules = rules
 sum.lastSubmit = state.runtimeLastSubmit
-state.runtimeSummary = sum
+rtSumKeep(sum, (held.marks ?: [:]))
 state.runtimeSummaryAt = now()
 }
-void runtimeAnnounce(Map pp, boolean force = false, Collection refresh = [], boolean cacheOnly = false, Map lights = null) {
+@Field static final java.util.concurrent.ConcurrentHashMap RT_SUMMARY_CACHE = new java.util.concurrent.ConcurrentHashMap()
+Map rtSumHeld() {
+String key = app.id as String
+Map held = RT_SUMMARY_CACHE.get(key)
+if (state.runtimeSummary != null || state.rtSumRows != null) {
+if (held == null && state.runtimeSummary instanceof Map) {
+held = [summary: state.runtimeSummary, marks: (state.rtSumRows instanceof Map ? state.rtSumRows : [:])]
+RT_SUMMARY_CACHE.put(key, held)
+}
+state.remove('runtimeSummary')
+state.remove('rtSumRows')
+}
+return held
+}
+void rtSumKeep(Map summary, Map marks) {
+RT_SUMMARY_CACHE.put(app.id as String, [summary: summary, marks: marks ?: [:]])
+}
+Map runtimeSummaryGet() {
+Map held = rtSumHeld()
+if (held != null) return (held.summary ?: [:])
+runtimeSummaryWarm(5)
+try { return runtimeSummaryPartial() } catch (Exception e) { log.warn "HAI Runtime: summary not built: ${e.message}" }
+return [rules: [], partial: true]
+}
+Map runtimeSummaryPartial() {
+Map pp = runtimePlat()
+List entries = ((Map) rtRegistry(pp).rules).values().findAll { ((Map) it).state != 'removed' }
+Map sum = tlSummaryCompose(tlSummaryPartialRows(entries, (state.runtimePaused ?: []), { Map e -> runtimeRuleName(e) }), now())
+sum.partial = true
+sum.lastSubmit = state.runtimeLastSubmit
+sum.stageFailure = rtStageFailure(pp)
+sum.writableVariables = runtimeIdList(settings.runtimeWritableVariables)
+if (state.runtimeRemoveFailure instanceof Map) sum.removeFailure = state.runtimeRemoveFailure
+return sum
+}
+@Field static final java.util.concurrent.ConcurrentHashMap RT_SUMMARY_REBUILD = new java.util.concurrent.ConcurrentHashMap()
+void runtimeSummaryWarm(int delaySeconds) {
+String k = app.id as String
+Object since = RT_SUMMARY_REBUILD.get(k)
+if (since != null && now() - (since as long) < 120000L) return
+RT_SUMMARY_REBUILD.put(k, now())
+runIn(delaySeconds, 'haiSummaryRebuild', [overwrite: true, data: [round: 1]])
+}
+def haiSummaryRebuild(Map data) {
+int round = ((data?.round ?: 1) as int)
+Map held = rtSumHeld()
+if (held != null && ((Map) (held.summary ?: [:])).partial != true) { RT_SUMMARY_REBUILD.remove(app.id as String); return }
+Map pp = runtimePlat([hold: true, budgetMs: RT_SUMMARY_PASS_MS])
+try { runtimeAnnounce(pp, false, [], false, null, true) } catch (Exception e) { log.warn "HAI Runtime: summary not rebuilt: ${e.message}" }
+boolean left = rtpCall(pp, 'overBudget', null) == true || ((List) (rtpCall(pp, 'slowChildren', null) ?: [])).size() > 0 ||
+((Map) (rtSumHeld()?.summary ?: [:])).partial == true
+if (left && round < RT_SUMMARY_PASS_MAX) {
+RT_SUMMARY_REBUILD.put(app.id as String, now())
+runIn(1, 'haiSummaryRebuild', [overwrite: true, data: [round: round + 1]])
+} else {
+RT_SUMMARY_REBUILD.remove(app.id as String)
+}
+}
+void runtimeAnnounce(Map pp, boolean force = false, Collection refresh = [], boolean cacheOnly = false, Map lights = null,
+boolean rebuild = false) {
 long t0 = now()
 List entries = ((Map) rtRegistry(pp).rules).values().findAll { it.state != 'removed' }
+Map held = rtSumHeld()
+if (held == null) {
+cacheOnly = false
+if (!rebuild) {
+Set wanted = entries.findAll { refresh?.contains(it.ruleId as String) }.collect { it.childId as String } as Set
+Closure inner = (Closure) pp.skipChild
+pp = new LinkedHashMap(pp)
+pp.skipChild = { Object cid -> !wanted.contains(cid as String) || (inner != null && inner(cid) == true) }
+runtimeSummaryWarm(5)
+}
+}
 boolean readFailed = false
 Closure read = { Map e, boolean detailed ->
 if (rtpCall(pp, 'skipChild', e.childId) == true) return null
@@ -3539,17 +4220,20 @@ Map names = runtimeDeviceNames(s?.doc instanceof Map ? rtDeviceIds((Map) s.doc) 
 if (s?.doc instanceof Map) { s = new LinkedHashMap(s); s.doc = tlFreshNames((Map) s.doc, names) }
 return [state: s, older: detailed ? rtOlderDocs(pp, e.ruleId as String, names) : [:]]
 }
-Map joined = tlSumCacheJoin((Map) state.rtSumRows, ((Map) (state.runtimeSummary ?: [:])).rules)
+Map joined = tlSumCacheJoin((Map) held?.marks, ((Map) (held?.summary ?: [:])).rules)
 Map got = tlSummaryRefresh(entries, joined, refresh, cacheOnly, lights, read, runtimeClock(), { Map e -> runtimeRuleName(e) })
 Map cache = got.cache
-List rows = got.rows
+List rows = tlSummaryUnread((List) got.rows, cache, (state.runtimePaused ?: []))
 int reads = got.reads as int
 Map links = (state.runtimeChildLinks ?: [:])
 Map keptLinks = tlPruneChildLinks(links, entries.collect { it.childId })
 if (keptLinks.size() != links.size()) state.runtimeChildLinks = keptLinks
-state.runtimePaused = rows.findAll { it.paused == true && it.state == 'active' }.collect { it.id as String }.sort()
+List wasPaused = (state.runtimePaused ?: [])
+state.runtimePaused = rows.findAll { Map row -> row.state == 'active' && (cache.containsKey(row.id as String) ? row.paused == true : wasPaused.contains(row.id as String)) }
+.collect { it.id as String }.sort()
 runtimeQueueAmState(pp)
 Map sum = tlSummaryCompose(rows, now())
+if (rows.any { !cache.containsKey(((Map) it).id as String) }) sum.partial = true
 if (now() - t0 > 1000L) haiDebug "HAI Runtime: summary took ${now() - t0} ms, ${reads} of ${rows.size()} rules read"
 sum.lastSubmit = state.runtimeLastSubmit
 sum.stageFailure = rtStageFailure(pp)
@@ -3562,15 +4246,14 @@ log.warn "HAI Runtime: ${RT_CHILD_MISMATCH_WORDS} HAI Engine expects ${RT_CHILD_
 }
 }
 sum.writableVariables = runtimeIdList(settings.runtimeWritableVariables)
-state.runtimeSummary = sum
-state.rtSumRows = tlSumCacheMarks(cache)
+if (state.runtimeRemoveFailure instanceof Map) sum.removeFailure = state.runtimeRemoveFailure
+rtSumKeep(sum, tlSumCacheMarks(cache))
 state.runtimeSummaryAt = now()
 if (!cacheOnly) state.runtimeAnnouncedAt = now()
 }
 boolean runtimeOfferEditorLink(Map e) {
 if (!state.accessToken || !e?.childId || !e?.ruleId) return false
-String base = "/apps/api/${app.id}/editor?access_token=${state.accessToken}&aud=${haiAudienceSecret('editor')}&v=${EDITOR_PAGE_SHA256.take(12)}".toString()
-String link = "${base}#rule=${URLEncoder.encode(e.ruleId as String, 'UTF-8')}".toString()
+String link = "${runtimeEditorLinkBase()}#rule=${URLEncoder.encode(e.ruleId as String, 'UTF-8')}".toString()
 Map linked = (state.runtimeChildLinks ?: [:])
 String mark = jsonHash(link).take(12)
 if (linked[e.childId as String] == mark) return false
@@ -3582,17 +4265,26 @@ return true
 } catch (Exception ex) { log.warn "HAI Runtime: could not link ${e.ruleId} to the editor: ${ex.message}" }
 return false
 }
-void runtimeRefreshEditorLinks() {
+String runtimeEditorLinkBase() {
+return "/apps/api/${app.id}/editor?access_token=${state.accessToken}&aud=${haiAudienceSecret('editor')}&v=${EDITOR_PAGE_SHA256.take(12)}&f=${editorFixedVersion()}".toString()
+}
+void runtimeRefreshEditorLinks(Map pp = null) {
 if (!state.accessToken) return
+Map reg = rtRegistry(pp ?: runtimePlat())
+String seen = jsonHash("${runtimeEditorLinkBase()}|${reg.revision}|${((Map) (state.runtimeChildLinks ?: [:])).size()}".toString()).take(16)
+if (RT_LINKS_SEEN.get(app.id.toString()) == seen) return
 int sent = 0
-for (Map e : ((Map) rtRegistry(runtimePlat()).rules).values()) {
+for (Map e : ((Map) reg.rules).values()) {
 if (e.state != 'removed' && runtimeOfferEditorLink(e)) sent++
 if (sent >= 4) {
 runIn(15, 'haiRefreshEditorLinksNow', [overwrite: true])
 break
 }
 }
+if (sent == 0) RT_LINKS_SEEN.put(app.id.toString(), seen)
+else RT_LINKS_SEEN.remove(app.id.toString())
 }
+@Field static final java.util.concurrent.ConcurrentHashMap RT_LINKS_SEEN = new java.util.concurrent.ConcurrentHashMap()
 def haiRefreshEditorLinksNow() { runtimeRefreshEditorLinks() }
 def haiWriteAmStateNow() {
 try { runtimeWriteAmState(runtimePlat([budgetMs: RT_WATCHDOG_BUDGET_MS])) }
@@ -3615,6 +4307,21 @@ Map reg = rtRegistry(pp)
 List rows = ((Map) reg.rules).values().findAll { it.state != 'removed' }
 .collect { Object o -> Map e = o; [e.ruleId, e.state, e.epoch, e.ruleHash].collect { it == null ? '' : it.toString() } }
 .sort { it[0] }
+List paused = ((List) (state.runtimePaused ?: [])).collect { it as String }.sort()
+StringBuilder fp = new StringBuilder()
+fp.append(AM_STATE_FILE).append('\u0001').append(reg.revision == null ? '' : reg.revision.toString()).append('\u0001')
+.append(AM_CAPS_SHA256).append('\u0001').append(paused.join('\u0002'))
+rows.each { List r -> fp.append('\u0001').append(r.join('\u0002')) }
+String text = fp.toString()
+String mk = app.id.toString()
+Map seen = AM_STATE_KEY_MEMO.get(mk)
+if (seen != null && seen.text == text) return seen.key as String
+String key = runtimeAmStateKeyHash(reg, rows)
+AM_STATE_KEY_MEMO.put(mk, [text: text, key: key])
+return key
+}
+@Field static final java.util.concurrent.ConcurrentHashMap AM_STATE_KEY_MEMO = new java.util.concurrent.ConcurrentHashMap()
+String runtimeAmStateKeyHash(Map reg, List rows) {
 return jsonHash(amScrubNulls([file: AM_STATE_FILE, revision: reg.revision, rules: rows, capabilities: AM_CAPS_SHA256,
 paused: ((List) (state.runtimePaused ?: [])).sort()]))
 }
@@ -3714,9 +4421,16 @@ unschedule('haiWatchdog')
 schedule(RT_WATCHDOG_CRON, 'haiWatchdog')
 if (state.everydayQueue) runIn(5, 'haiEverydayStep', [overwrite: true])
 if (state.runtimeAutoQueue) runIn(5, 'haiAutoActivateQueued', [overwrite: true])
+runtimeSummaryWarm(30)
 }
-@Field static final List RT_STATE_KEYS = ['rtLog', 'rtWatchdog', 'rtShown', 'rtCandidates']
+@Field static final List RT_STATE_KEYS = ['rtLog', 'rtShown']
+@Field static final List RT_COLD_KEYS = ['rtIndex', 'rtVersions', 'rtCandidates', 'rtWatchdog', 'haiAllowSeen']
+@Field static final List RT_COLD_FROM_ATOMIC = ['rtVersions', 'rtCandidates', 'rtWatchdog']
+@Field static final java.util.concurrent.ConcurrentHashMap RT_COLD = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap RT_COLD_DIRTY = new java.util.concurrent.ConcurrentHashMap()
+@Field static final List RT_SHARED_READ_KEYS = ['rtRegistry', 'rtIndex']
 Object runtimeStoreGet(String key) {
+if (RT_COLD_KEYS.contains(key)) return runtimeColdGet(key)
 if (!RT_STATE_KEYS.contains(key)) return atomicState[key]
 Object v = state[key]
 if (v == null && !(((List) (state.rtMovedKeys ?: [])).contains(key))) {
@@ -3727,13 +4441,76 @@ state.rtMovedKeys = ((List) (state.rtMovedKeys ?: [])) + [key]
 return v
 }
 void runtimeStorePut(String key, Object value) {
+if (RT_COLD_KEYS.contains(key)) { runtimeColdPut(key, value); return }
 if (!RT_STATE_KEYS.contains(key)) { atomicState[key] = value; return }
 state[key] = value
 if (!(((List) (state.rtMovedKeys ?: [])).contains(key))) state.rtMovedKeys = ((List) (state.rtMovedKeys ?: [])) + [key]
 }
+String runtimeColdFile(String key) { return "hai-engine-${app.id}-${key}.json".toString() }
+Object runtimeColdGet(String key) {
+String k = "${app.id}:${key}".toString()
+Object v = RT_COLD.get(k)
+if (v != null) return v
+Object got = null
+byte[] b = null
+try { b = downloadHubFile(runtimeColdFile(key)) } catch (Exception e) { b = null }
+if (b != null && b.length > 0) {
+try {
+Object parsed = new groovy.json.JsonSlurper().parseText(new String(b, 'UTF-8'))
+if (parsed instanceof Map || parsed instanceof List) got = runtimeCopy(parsed)
+} catch (Exception e) {
+log.warn "HAI Runtime: ${runtimeColdFile(key)} could not be read (${e.message}); what it held is rebuilt as needed"
+}
+}
+Object old = state[key]
+if (old == null && !(((List) (state.rtMovedKeys ?: [])).contains(key)) && RT_COLD_FROM_ATOMIC.contains(key)) old = atomicState[key]
+if (old instanceof Map && !(got instanceof List)) {
+Map merged = runtimeCopy(old)
+if (got != null) merged.putAll((Map) got)
+got = merged
+RT_COLD_DIRTY.put(k, true)
+runIn(2, 'haiColdFlush', [overwrite: true])
+} else if (old instanceof List) {
+if (got == null) got = runtimeCopy(old)
+RT_COLD_DIRTY.put(k, true)
+runIn(2, 'haiColdFlush', [overwrite: true])
+}
+if (got == null) got = new LinkedHashMap()
+RT_COLD.put(k, got)
+return got
+}
+void runtimeColdPut(String key, Object value) {
+String k = "${app.id}:${key}".toString()
+RT_COLD.put(k, value instanceof Map || value instanceof List ? runtimeCopy(value) : new LinkedHashMap())
+RT_COLD_DIRTY.put(k, true)
+runIn(2, 'haiColdFlush', [overwrite: true])
+}
+def haiColdFlush() {
+RT_COLD_KEYS.each { String key ->
+String k = "${app.id}:${key}".toString()
+boolean wrote = false
+if (RT_COLD_DIRTY.remove(k) != null && RT_COLD.get(k) != null) {
+try {
+uploadHubFile(runtimeColdFile(key), groovy.json.JsonOutput.toJson(RT_COLD.get(k)).getBytes('UTF-8'))
+wrote = true
+} catch (Exception e) {
+RT_COLD_DIRTY.put(k, true)
+log.warn "HAI Runtime: ${runtimeColdFile(key)} not written (${e.message}); kept in memory and tried again"
+return
+}
+}
+if ((wrote || RT_COLD.get(k) != null) && state[key] != null) state.remove(key)
+if ((wrote || RT_COLD.get(k) != null) && RT_COLD_FROM_ATOMIC.contains(key) && !(((List) (state.rtMovedKeys ?: [])).contains(key))) {
+try { atomicState.remove(key) } catch (Exception ignored) { }
+state.rtMovedKeys = ((List) (state.rtMovedKeys ?: [])) + [key]
+}
+}
+}
 @Field static final long RT_CHILD_SLOW_MS = 10000L
 @Field static final long RT_WATCHDOG_BUDGET_MS = 5000L
 @Field static final int RT_WATCHDOG_MORE_MAX = 20
+@Field static final long RT_SUMMARY_PASS_MS = 750L
+@Field static final int RT_SUMMARY_PASS_MAX = 120
 Map runtimePlat(Map opts = null) {
 Map memo = [:]
 boolean hold = opts?.hold == true
@@ -3749,11 +4526,12 @@ atomicGet : { Object k ->
 String key = k as String
 if (!hold) return runtimeStoreGet(key)
 if (!held.containsKey(key)) held[key] = runtimeCopy(runtimeStoreGet(key))
+if (RT_SHARED_READ_KEYS.contains(key)) return held[key]
 return runtimeCopy(held[key])
 },
 atomicPut : { List a ->
 String key = a[0] as String
-if (hold && held.containsKey(key) && held[key] == a[1]) return
+if (hold && held.containsKey(key) && !a[1].is(held[key]) && held[key] == a[1]) return
 runtimeStorePut(key, a[1])
 if (hold) held[key] = runtimeCopy(a[1])
 },
@@ -3778,6 +4556,7 @@ hsmAllowed : { Object u -> settings.runtimeAllowHsm != false },
 hubPowerAllowed: { Object u -> settings.runtimeAllowHubPower != false },
 ruleKey : { Object u -> haiRuleKey() },
 rmSwitched : { Object u -> haiSwitchedPairs() },
+shadowWatch: { Object rid -> haiShadowWatchOf(rid as String) },
 liveUsers : { Object dv -> runtimeLiveUsers(dv) },
 hubVariables: { Object u -> getAllGlobalVars() },
 setHubVariable: { List a -> if (setGlobalVar(a[0] as String, a[1]) == false) throw new Exception("the hub refused to set the variable ${a[0]}".toString()) },
@@ -3785,14 +4564,14 @@ zone : { Object u -> location.timeZone?.ID },
 sunDays : { Object u -> runtimeSun() },
 newId : { Object p -> "${p}${UUID.randomUUID().toString().replace('-', '')}".toString() },
 addChild : { Object ruleId -> runtimeAddChild(ruleId as String) },
-childExists: { Object id -> runtimeChild(id) != null },
+childExists: { Object id -> runtimePlatChild(memo, id) != null },
 childIds : { Object u -> getChildApps()?.collect { it.id.toString() } },
 warn : { Object m -> log.warn(m as String) },
 child : { List a ->
-if (budget <= 0L) return runtimeChildCall(a[0], a[1] as String, a[2])
+if (budget <= 0L) return runtimeChildCall(a[0], a[1] as String, a[2], runtimePlatChild(memo, a[0]))
 long t = now()
 try {
-return runtimeChildCall(a[0], a[1] as String, a[2])
+return runtimeChildCall(a[0], a[1] as String, a[2], runtimePlatChild(memo, a[0]))
 } catch (Exception e) {
 slow << (a[0] as String)
 throw e
@@ -3803,11 +4582,13 @@ log.warn "HAI Runtime: rule app ${a[0]} took ${now() - t} ms to answer ${a[1]}; 
 }
 }
 },
-removeChild: { Object id -> deleteChildApp(id as Long) },
+removeChild: { Object id -> memo.remove("app:${id}".toString()); deleteChildApp(id as Long) },
 ruleRemoved: { Object id -> haiMigrationForget(id as String) },
 checker : { Object r -> checkerCall((Map) r) },
 ]
 plat.checkedInventory = { Object d -> runtimeCheckedInventory(plat, d) }
+plat.spareChild = { Object rid -> runtimeSpareTake(plat, memo, rid as String) }
+plat.later = { Object item -> runtimeLater((Map) item) }
 Closure everyDevice = (Closure) plat.inventory
 plat.inventory = { Object d -> d instanceof Map ? runtimeCheckedInventory(plat, d) : everyDevice(d) }
 if (timing != null) {
@@ -3818,13 +4599,29 @@ timing[k] = ((timing[k] ?: 0L) as long) + (t - (timing._last as long))
 timing._last = t
 }
 }
+plat.watchdogAt = { Object u -> state.runtimeWatchdogAt }
+plat.watchdogKeep = { Object rec -> runtimeWatchdogKeep((Map) rec) }
 if (budget > 0L) {
+plat.quietMemo = { Object u -> runtimeQuietMemo() }
 plat.skipChild = { Object childId -> now() - passFrom > budget || slow.contains(childId as String) }
 plat.overBudget = { Object u -> now() - passFrom > budget }
 plat.slowChildren = { Object u -> new ArrayList(slow) }
 }
 return plat
 }
+boolean runtimeWatchdogKeep(Map rec) {
+if (rec == null) return false
+RT_COLD.put("${app.id}:${RT_WATCHDOG_KEY}".toString(), runtimeCopy(rec))
+state.runtimeWatchdogAt = rec.lastWatchdogAt
+return true
+}
+Map runtimeQuietMemo() {
+String k = app.id.toString()
+Map m = RT_QUIET_MEMO.get(k)
+if (m == null) { m = new java.util.concurrent.ConcurrentHashMap(); RT_QUIET_MEMO.put(k, m) }
+return m
+}
+@Field static final java.util.concurrent.ConcurrentHashMap RT_QUIET_MEMO = new java.util.concurrent.ConcurrentHashMap()
 Object runtimeCopy(Object v) {
 if (v instanceof Map) {
 Map out = new LinkedHashMap()
@@ -3839,10 +4636,21 @@ return out
 if (v instanceof CharSequence && !(v instanceof String)) return v.toString()
 return v
 }
-List runtimeSelectedRows() {
-return ((settings.runtimeAllowDevices ?: []) as List).findAll { it != null }.collect { d -> [id: d.id.toString(), driver: d.typeName?.toString(), name: d.displayName?.toString()] }
+Map haiAllowedById(Collection onlyIds = null) {
+Set want = onlyIds == null ? null : (onlyIds.collect { it.toString() } as Set)
+Map out = new LinkedHashMap()
+if (want != null && want.isEmpty()) return out
+((settings.runtimeAllowDevices ?: []) as List).each { d ->
+if (d == null) return
+String id = d.id.toString()
+if (want == null || want.contains(id)) out.put(id, d)
 }
-List runtimeAllowList() { return rtEffectiveAllowList(runtimeSelectedRows()) }
+return out
+}
+List runtimeSelectedRows(Map byId = null) {
+return ((Map) (byId ?: haiAllowedById())).values().collect { d -> [id: d.id.toString(), driver: d.typeName?.toString(), name: d.displayName?.toString()] }
+}
+List runtimeAllowList(Map byId = null) { return rtEffectiveAllowList(((Map) (byId ?: haiAllowedById())).keySet().collect { [id: it] }) }
 List runtimeIdList(Object v) {
 if (v == null) return []
 if (v instanceof Collection) return ((Collection) v).collect { it.toString() }
@@ -3852,8 +4660,8 @@ try { return ((List) new groovy.json.JsonSlurper().parseText(t)).collect { it.to
 }
 return t.split(',').collect { it.trim() }.findAll { it }
 }
-Map runtimePurposes() {
-List allow = runtimeAllowList()
+Map runtimePurposes(List allowIn = null) {
+List allow = allowIn != null ? allowIn : runtimeAllowList()
 Map out = [:]
 allow.each { String id ->
 List found = []
@@ -3875,7 +4683,7 @@ Map inv = invNew()
 List allow = ((List) (rtpCall(pp, 'allowList', null) ?: [])).collect { it.toString() }
 Set wanted = (rtDeviceIds(doc) as Set).findAll { allow.contains(it) } as Set
 Map purposes = wanted.isEmpty() ? [:] : (rtpCall(pp, 'purposes', null) ?: [:])
-((settings.runtimeAllowDevices ?: []) as List).findAll { it != null && wanted.contains(it.id.toString()) }.each { d ->
+if (!wanted.isEmpty()) haiAllowedById(wanted).values().each { d ->
 Map row = rtDeviceRow(d, (String) purposes[d.id.toString()])
 inv.devices[row.id] = row
 }
@@ -3891,9 +4699,11 @@ return inv
 }
 Map runtimeInventory(Map doc = null) {
 Map inv = invNew()
-List allow = runtimeAllowList()
-Map purposes = runtimePurposes()
-((settings.runtimeAllowDevices ?: []) as List).findAll { it != null && allow.contains(it.id.toString()) }.each { d ->
+Map byId = haiAllowedById()
+List allow = runtimeAllowList(byId)
+Map purposes = runtimePurposes(allow)
+Set allowSet = allow.collect { it.toString() } as Set
+byId.values().findAll { allowSet.contains(it.id.toString()) }.each { d ->
 Map row = rtDeviceRow(d, (String) purposes[d.id.toString()])
 inv.devices[row.id] = row
 }
@@ -3907,7 +4717,8 @@ try { ((Collection) inv.rmRules).addAll(schemaRmRuleRows(RMUtils.getRuleList('5.
 }
 return inv
 }
-Map runtimeSun() {
+Map runtimeSun() { return haiSunCached('runtime', 3) { runtimeSunNow() } }
+Map runtimeSunNow() {
 Map out = [:]
 TimeZone tz = location.timeZone
 for (int i = 0; i < 3; i++) {
@@ -3923,6 +4734,92 @@ String runtimeAddChild(String ruleId) {
 def c = addChildApp('gordonthelander', RUNTIME_CHILD_NAME, "HAI rule ${ruleId}".toString().take(60))
 return c.id.toString()
 }
+@Field static final int RT_SPARE_POOL = 1
+@Field static final String RT_SPARE_LABEL = 'HAI spare (unused)'
+Set runtimeSpareUsed(Map pp) {
+return ((Map) rtRegistry(pp).rules).values().collect { ((Map) it).childId }.findAll { it != null }.collect { it as String } as Set
+}
+String runtimeSpareTake(Map pp, Map memo, String ruleId) {
+List pool = ((List) (state.rtSparePool ?: [])).collect { it as String }
+if (pool.isEmpty()) return null
+Set used = runtimeSpareUsed(pp)
+if (!(memo.sparesTaken instanceof Set)) memo.sparesTaken = [] as Set
+Set taken = (Set) memo.sparesTaken
+String id = pool.find { String c -> !used.contains(c) && !taken.contains(c) && runtimePlatChild(memo, c) != null }
+if (id != null) taken << id
+return id
+}
+def haiSpareFill() { runtimeSpareFill(runtimePlat()) }
+void runtimeSpareFill(Map pp) {
+boolean notYet = false
+try { notYet = app.getInstallationState() != 'COMPLETE' } catch (Exception e) { notYet = false }
+if (notYet) return
+List had = ((List) (state.rtSparePool ?: [])).collect { it as String }
+Set used = runtimeSpareUsed(pp)
+List pool = had.findAll { String c -> !used.contains(c) && runtimeChild(c) != null }
+while (pool.size() < RT_SPARE_POOL) {
+try {
+def c = addChildApp('gordonthelander', RUNTIME_CHILD_NAME, RT_SPARE_LABEL)
+pool << c.id.toString()
+} catch (Exception e) {
+log.warn "HAI Runtime: the spare rule app was not made (${e.message}); a new rule makes its own app until it is"
+break
+}
+}
+if (pool != had) state.rtSparePool = pool
+}
+boolean runtimeSpareGive(Map pp, String childId) {
+List pool = ((List) (state.rtSparePool ?: [])).collect { it as String }
+if (childId == null || pool.contains(childId) || pool.size() >= RT_SPARE_POOL || runtimeSpareUsed(pp).contains(childId)) return false
+def c = runtimeChild(childId)
+if (c == null) return false
+try { if (c.label != RT_SPARE_LABEL) c.updateLabel(RT_SPARE_LABEL) } catch (Exception e) { log.warn "HAI Runtime: could not relabel app ${childId} as the spare: ${e.message}" }
+state.rtSparePool = pool + [childId]
+return true
+}
+@Field static final java.util.concurrent.ConcurrentHashMap RT_LATER = new java.util.concurrent.ConcurrentHashMap()
+void runtimeLater(Map item) {
+String k = app.id as String
+List q = RT_LATER.get(k)
+RT_LATER.put(k, (q ?: []) + [item])
+if (q == null || q.isEmpty()) runIn(1, 'haiRuntimeAfter', [overwrite: true])
+}
+def haiRuntimeAfter() {
+long afterStarted = now()
+List q = RT_LATER.remove(app.id as String)
+Map pp = runtimePlat([hold: true])
+List paused = (state.runtimePaused ?: [])
+(q ?: []).each { Object io ->
+Map item = io
+try {
+Map r = rtRecordAfter(pp, item)
+((List) (r.chainWarnings ?: [])).each { Object co ->
+Map c = co
+if (c.kind != 'alsoUsed') log.warn "HAI Runtime: ${item.ruleId} - ${c.message}"
+}
+if (item.what == 'recorded') {
+Map e = rtEntry(pp, item.ruleId)
+def child = e?.childId == null ? null : runtimeChild(e.childId)
+if (child != null && child.label == RT_SPARE_LABEL) {
+try { child.updateLabel(rtChildLabel(runtimeNameWithValues(runtimeRuleName(e)), e.ruleId, e.state, paused.contains(e.ruleId))) }
+catch (Exception ex) { log.warn "HAI Runtime: could not name ${e.ruleId}'s rule app: ${ex.message}" }
+}
+}
+} catch (Exception e) {
+log.warn "HAI Runtime: the bookkeeping after ${item.ruleId}'s activation did not finish (${e.message}); nothing it decides on is lost"
+}
+}
+runtimeSpareFill(pp)
+if (HAI_ENVIRONMENT == 'DEV' && haiDiagnosticsActive()) log.info "HAI runtime after-put timings (ms): items=${(q ?: []).size()}, total=${now() - afterStarted}"
+}
+def runtimePlatChild(Map memo, Object childId) {
+if (childId == null) return null
+String k = "app:${childId}".toString()
+if (memo.containsKey(k)) return memo[k]
+def c = runtimeChild(childId)
+if (c != null) memo[k] = c
+return c
+}
 def runtimeChild(Object childId) {
 if (childId == null) return null
 def c = getChildAppById(childId.toString() as Long)
@@ -3931,11 +4828,12 @@ return c ?: getChildApps()?.find { it.id.toString() == childId.toString() }
 Map haiRuleOwnVariables(Map doc) {
 try {
 if (!(doc?.id instanceof String)) return null
-boolean uses = ((Map) (doc.refs ?: [:])).values().any { it instanceof Map && ((Map) it).kind == 'variable' && ((Map) it).scope == 'rule' }
+boolean uses = ((Map) (doc.refs ?: [:])).values().any { it instanceof Map && ((((Map) it).kind == 'variable' && ((Map) it).scope == 'rule') || ((Map) it).kind == 'self') }
 if (!uses) return null
 Map pp = runtimePlat()
 Map e = rtEntry(pp, doc.id as String)
-if (e == null || e.state == 'removed' || runtimeChild(e.childId) == null) return null
+if (e == null || e.state == 'removed') return [ruleId: doc.id, notOnHub: true]
+if (runtimeChild(e.childId) == null) return null
 Map view = runtimeChildCall(e.childId, 'haiVars', [])
 if (view?.vars instanceof Map) return [ruleId: doc.id, values: view.vars]
 } catch (Exception ex) {
@@ -3943,13 +4841,14 @@ log.warn "HAI Engine editor: a rule's own variables were not read (${ex.message}
 }
 return null
 }
-Object runtimeChildCall(Object childId, String method, List args) {
-def c = runtimeChild(childId)
+Object runtimeChildCall(Object childId, String method, List args, Object found = null) {
+def c = found ?: runtimeChild(childId)
 if (c == null) throw new Exception("no rule child ${childId}")
 switch (method) {
 case 'haiBuild': return c.haiBuild()
 case 'haiSetup': return c.haiSetup((List) args[0], args[1], args[2], args.size() > 3 ? args[3] : [:])
-case 'haiStage': return c.haiStage((Map) args[0], args[1] as String, args[2] as String, args[3] as String, args[4], args[5], args.size() > 6 ? args[6] : false)
+case 'haiStage': return c.haiStage((Map) args[0], args[1] as String, args[2] as String, args[3] as String, args[4], args[5], args.size() > 6 ? args[6] : false,
+args.size() > 7 ? args[7] == true : false)
 case 'haiLifecycle': return c.haiLifecycle(args[0] as String, args[1] as String)
 case 'haiOverdue':
 if (args.size() > 3) {
@@ -3976,11 +4875,7 @@ throw new Exception("unknown child method ${method}")
 }
 Map runtimeDeviceNames(Collection onlyIds = null) {
 Map out = [:]
-Set want = onlyIds == null ? null : (onlyIds.collect { it.toString() } as Set)
-if (want != null && want.isEmpty()) return out
-((settings.runtimeAllowDevices ?: []) as List).each { d ->
-if (d != null && (want == null || want.contains(d.id.toString()))) out.put("dev:${d.id}".toString(), d.displayName.toString())
-}
+haiAllowedById(onlyIds).each { String id, d -> out.put("dev:${id}".toString(), d.displayName.toString()) }
 return out
 }
 String runtimeNameWithValues(String name) {
@@ -4001,8 +4896,11 @@ return e.doc instanceof Map ? e.doc : null
 }
 String runtimeRuleName(Map e) {
 if (e == null) return ''
-Object n = (e.index instanceof Map) ? ((Map) e.index).name : ((e.doc instanceof Map) ? ((Map) e.doc).name : null)
-if (n == null) n = rtCandidates(runtimePlat()).find { it.ruleId == e.ruleId }?.name
+Object n = rtIndexStored([atomicGet: { Object k -> runtimeStoreGet(k as String) }], e)?.name
+if (n == null) {
+Object cands = runtimeStoreGet(RT_CANDIDATES_KEY)
+if (cands instanceof List) n = ((Map) ((List) cands).find { it instanceof Map && ((Map) it).ruleId == e.ruleId })?.name
+}
 return (n ?: e.ruleId) as String
 }
 Closure runtimeClock() {
@@ -4857,7 +5755,7 @@ return names.isEmpty() ? '(no device chosen)' : names.size() == 1 ? names[0] : n
 String rDelay(Map doc, Map a) {
 Object s = a.seconds
 if (s == null && a.modeSeconds == null && a.randomSeconds == null) throw new Exception('a delay with no length')
-String len = s instanceof Map ? "the number of ${((Map) s).unit ?: 'seconds'} in ${rName(doc, ((Map) s).ref)}".toString() : s != null ? rSeconds(s) : null
+String len = s instanceof Map ? "the number of ${((Map) s).unit ?: 'seconds'} in ${rName(doc, ((Map) s).ref)}${rNowBracket(doc, a)}".toString() : s != null ? rSeconds(s) : null
 if (a.modeSeconds instanceof List) {
 String per = ((List) a.modeSeconds).collect { Object m -> "${(((Map) m).seconds as long) == 0L ? 'no time' : rSeconds(((Map) m).seconds)} in ${rName(doc, ((Map) m).ref)}" }.join(', ')
 len = len == null ? "${per}, and no time in any other mode".toString() : "${per}, and ${len} in any other mode".toString()
@@ -4959,6 +5857,9 @@ if (t.condition != null) {
 Map bare = new LinkedHashMap(t); bare.remove('condition')
 return "${renderTrigger(doc, bare)}, if ${renderCondition(doc, (Map) t.condition)}".toString()
 }
+return rTriggerWords(doc, t) + rNowBracket(doc, t)
+}
+String rTriggerWords(Map doc, Map t) {
 switch (t.kind) {
 case 'deviceAttribute':
 String who = rName(doc, t.ref)
@@ -4977,7 +5878,7 @@ String verb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', re
 .get(t.action ?: 'pushed') ?: (t.action as String)
 return "button ${t.number} on ${rName(doc, t.ref)} is ${verb}".toString()
 case 'schedule':
-String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${t.date}" : " on ${t.date}") :
+String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${rDateSaid(t.date as String, false)}" : " on ${rDateSaid(t.date as String)}") :
 (t.days ? " on ${((List) t.days).collect { RENDER_DAYS[it] ?: it }.join(', ')}" : '')
 return "it is ${rTimeSpec(t.at, t.offsetMinutes, doc)}${on}".toString()
 case 'periodic':
@@ -4993,7 +5894,7 @@ return "its end point is called"
 case 'rulePaused':
 return "${rName(doc, t.ref)} is ${t.value == false ? 'resumed' : 'paused'}".toString()
 case 'hsmStatus':
-return t.to ? "HSM's status changes to ${((List) t.to).join(' or ')}".toString() : "HSM's status changes"
+return t.to ? "HSM's status changes to ${rHsmSaid((List) t.to)}".toString() : "HSM's status changes"
 case 'hsmAlert':
 return t.alerts ? "HSM raises a ${((List) t.alerts).join(' or ')} alert".toString() : 'HSM raises any alert'
 case 'locationEvent':
@@ -5044,12 +5945,12 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 String what = c.attribute == null ? 'anything' : (c.containsKey('value') ? "${c.attribute} ${c.value}".toString() : c.attribute as String)
-return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}".toString()
+return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
-return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}".toString()
+return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
-Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : ((x as String).size() == 5 ? "${x} (every year)".toString() : x as String) }
-return c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()
+Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : rDateSaid(x as String) }
+return (c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()) + rNowBracket(doc, c)
 case 'deviceAttribute':
 List keys = []
 if (c.ref) keys << c.ref
@@ -5065,11 +5966,11 @@ Map word = c.everyday instanceof String ? EVERYDAY_WORDS.get(c.everyday) : null
 if (word != null) {
 String how = c.op == 'matches' ? "by what ${lead} reports".toString()
 : "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${c.attribute == 'illuminance' ? ' lux' : ''}".toString()
-return "it is ${word.say} (${how})${fresh}".toString()
+return "it is ${word.say} (${how})${fresh}${rNowBracket(doc, c)}".toString()
 }
-return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}".toString()
+return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}${rNowBracket(doc, c)}".toString()
 case 'variable':
-return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}".toString()
+return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${rNowBracket(doc, c)}".toString()
 case 'mode':
 List names = coreModeNames(doc, c)
 if (names.isEmpty()) {
@@ -5077,16 +5978,20 @@ boolean chose = c.refs instanceof List && !((List) c.refs).isEmpty() || c.ref !=
 return chose ? 'the mode is (a mode this rule does not declare)' : 'the mode is (no mode chosen)'
 }
 String last = names.last() as String
-return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}".toString()
+return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}${rNowBracket(doc, c)}".toString()
 case 'timeWindow':
-return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}".toString()
+Map nw = rNowWindowOf(doc, c)
+String fromAt = nw?.from != null ? " (${nw.from})" : ''
+String over = nw?.overnight ? 'window runs overnight' : null
+String toAt = nw?.to != null ? " (${nw.to}${over ? '; ' + over : ''})" : (over ? " (${over})" : '')
+return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)}${fromAt} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}${toAt}".toString()
 case 'rulePaused':
-return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}".toString()
+return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 return (c.value == 'timeout' ? 'the wait before this step gave up'
 : 'the wait before this step ended on what it was waiting for')
 case 'hsmStatus':
-return "HSM's status is ${((List) (c.value ?: [])).join(' or ')}".toString()
+return "HSM's status is ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
 List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "it was started by ${started.join(' or ')}".toString()
@@ -5111,7 +6016,10 @@ int before = out.size()
 switch (a.type) {
 case 'command':
 String tmpl = a.command == null ? '(no command chosen) on %s' : (RENDER_COMMANDS[a.command as String] ?: "run ${a.command} on %s")
-List args = ((List) (a.args ?: [])).collect { it instanceof Map && ((Map) it).ref ? "the value of ${rName(doc, ((Map) it).ref)}".toString() : it }
+List rawArgs = (a.args ?: [])
+List args = rawArgs.collect { it instanceof Map && ((Map) it).ref ? "the value of ${rName(doc, ((Map) it).ref)}".toString() : it }
+boolean firstVar = !rawArgs.isEmpty() && rawArgs[0] instanceof Map && ((Map) rawArgs[0]).ref != null
+if (firstVar) tmpl = tmpl.replace('%s%%', '%s (as %%)').replace('%sK', '%s (in K)')
 String who = a.refs instanceof List ? rDevices(doc, (a.ref != null ? [a.ref] : []) + a.refs) : rName(doc, a.ref)
 String line
 int wanted = (tmpl =~ /%s/).count
@@ -5123,7 +6031,7 @@ line = "${verb} button ${args ? args[0] : '?'} on ${who}".toString()
 else if (a.command == 'playSound') line = String.format(tmpl, args ? args[0] : '?', who)
 else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(args))
 else line = String.format(tmpl, ([who] + (wanted > 1 ? [args ? args[0] : '?'] : [])) as Object[])
-if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += " at ${args[1]}%"
+if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += rawArgs[1] instanceof Map ? " at ${args[1]} (as %)" : " at ${args[1]}%"
 if (a.command == 'flash' && args) line += ", every ${args[0]} ms"
 if (a.command == 'speak' && args.size() > 1 && args[1] != null && args[1] != '') line += " at volume ${args[1]}"
 if (a.command == 'speak' && args.size() > 2 && args[2] != null && args[2] != '') line += " in the voice ${args[2]}"
@@ -5132,10 +6040,10 @@ a.command == 'setColorTemperature' ? (args.size() > 2 ? args[2] : null) : null
 if (fade != null) line += " over ${rSeconds(fade)}"
 if (a.onlyIfOn == true) line += ', only those that are on'
 if (a.refs instanceof List && ((a.meterMs ?: 0) as int) > 0) line += ", one at a time, ${a.meterMs} ms apart"
-out << (n + line.capitalize())
+out << (n + line.capitalize() + rNowBracket(doc, a))
 break
 case 'setVariable':
-out << "${n}Set ${rName(doc, a.ref)} to ${a.op == null ? a.value : rSetVarOp(doc, a)}".toString()
+out << "${n}Set ${rName(doc, a.ref)} to ${a.op == null ? a.value : rSetVarOp(doc, a)}${rNowBracket(doc, a)}".toString()
 break
 case 'wait':
 if (a.waitKind == 'delay') {
@@ -5197,10 +6105,10 @@ out << "${n}Put ${rDevices(doc, a.refs)} back as last remembered".toString()
 break
 case 'customCommand':
 List cargs = (a.args ?: [])
-out << "${n}Send the command ${a.command ?: '(none chosen)'} to ${rName(doc, a.ref)}${cargs ? ' with ' + cargs.collect { it instanceof String ? '"' + it + '"' : it }.join(', ') : ''}".toString()
+out << "${n}Send the command ${a.command ?: '(none chosen)'} to ${rName(doc, a.ref)}${cargs ? ' with ' + cargs.collect { it instanceof String ? '"' + it + '"' : it }.join(', ') : ''}${rNowBracket(doc, a)}".toString()
 break
 case 'log':
-out << "${n}Write to the hub's log${a.level == 'warn' ? ' as a warning' : ''}: \"${a.text ?: '(no text yet)'}\"".toString()
+out << "${n}Write to the hub's log${a.level == 'warn' ? ' as a warning' : ''}: \"${a.text ?: '(no text yet)'}\"${rNowBracket(doc, a)}".toString()
 break
 case 'deviceEnabled':
 List dnames = ((List) (a.refs ?: [])).collect { rName(doc, it) }
@@ -5220,7 +6128,7 @@ Map mref = ((Map) (doc.refs ?: [:])).get(a.ref)
 out << "${n}Change the hub's mode to ${mref ? mref.name : (a.value ?: '(no mode chosen)')}".toString()
 break
 case 'setRuleBoolean':
-out << "${n}Set the Private Boolean of ${rRules(doc, a.rules)} to ${a.value}".toString()
+out << "${n}Set the Private Boolean of ${rRules(doc, a.rules)} to ${a.value}${rNowBracket(doc, a)}".toString()
 break
 case 'http':
 String keep = a.result ? ", keeping ${a.field ? a.field + ' from ' : ''}the answer in ${rName(doc, a.result)}; if it fails or none comes within ${rSeconds(a.timeoutSeconds ?: NET_DEFAULT_TIMEOUT_SECONDS)}, the step fails" : ''
@@ -5334,6 +6242,39 @@ if (doc.pauseMode == 'hold') out << 'If it is paused, runs already going wait wh
 List logs = [logEvents: 'events', logTriggers: 'triggers', logActions: 'actions'].findAll { k, v -> doc[k] == true }.collect { it.value }
 if (logs) out << "It logs its ${logs.join(', ')} to the hub's Logs page.".toString()
 return out
+}
+@Field static final String RENDER_NOW = '_now'
+@Field static final Map RENDER_HSM_WORDS = [armedAway: 'Armed away', armingAway: 'Arming away', armedHome: 'Armed home',
+armingHome: 'Arming home', armedNight: 'Armed night', armingNight: 'Arming night', disarmed: 'Disarmed', allDisarmed: 'All disarmed']
+@Field static final List RENDER_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+'October', 'November', 'December']
+String rDateSaid(String d, boolean yearly = true) {
+java.util.regex.Matcher m = (d ?: '') =~ /^(?:(\d{4})-)?(\d{2})-(\d{2})$/
+if (!m.matches()) return d
+int mo = m.group(2) as int
+if (mo < 1 || mo > 12) return d
+String said = "${m.group(3) as int} ${RENDER_MONTHS[mo - 1]}".toString()
+return m.group(1) != null ? "${said} ${m.group(1)}".toString() : (yearly ? "${said} (every year)".toString() : said)
+}
+String rHsmSaid(List values) {
+return values.collect { Object v ->
+String w = (RENDER_HSM_WORDS[v?.toString()] ?: v?.toString()) as String
+w ? w.substring(0, 1).toLowerCase() + w.substring(1) : w
+}.join(' or ')
+}
+String rNowBracket(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).note : null
+if (!(f instanceof Closure)) return ''
+String n = null
+try { n = (String) ((Closure) f).call(doc, node) } catch (Exception e) { n = null }
+return n == null ? '' : " (${n})".toString()
+}
+Map rNowWindowOf(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).window : null
+if (!(f instanceof Closure)) return null
+try { return ((Closure) f).call(doc, node) } catch (Exception e) { return null }
 }
 void dFlatten(Object node, String path, Map out) {
 if (node instanceof Map) {
@@ -5554,7 +6495,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = '63d1992f4303e5b1bfc1ef43c469b1a7f519eeb9dc16d62abb1b417b3bfb35b0'
+@Field static final String EDITOR_PAGE_SHA256 = '179ac2e6a0779ca36a069bfb1a58ad1006442662f51a6c66ff810091ae2a0b58'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = 'd24031d13143e19736db036db89e38ff3bf9c86a628f578a0666d89ad5f12f23'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -6282,7 +7223,7 @@ return [status: 202, body: body, payload: out.payload]
 }
 @Field static final String RT_ENGINE = 'HAI-1'
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '8ad5a31ea636f4b6'
+@Field static final String RT_CHILD_BUILD = 'b2847c210710c4ff'
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
 @Field static final long RT_CLAIM_MS = 600000L
@@ -6304,8 +7245,11 @@ void rtCanonInto(Object v, StringBuilder sb) {
 if (v == null) { sb.append('null'); return }
 if (v instanceof Map) {
 List keys = ((Map) v).keySet().collect { it.toString() }.sort()
-Map byText = [:]
+Map byText = v
+if (((Map) v).keySet().any { !(it instanceof String) }) {
+byText = [:]
 ((Map) v).each { Object k, Object x -> byText.put(k.toString(), x) }
+}
 sb.append('{')
 keys.eachWithIndex { String k, int i ->
 if (i > 0) sb.append(',')
@@ -6339,8 +7283,10 @@ return
 }
 rtCanonString(v.toString(), sb)
 }
+@Field static final java.util.regex.Pattern RT_CANON_PLAIN = ~/[^"\\\x00-\x1f]*/
 void rtCanonString(String s, StringBuilder sb) {
 sb.append('"')
+if (RT_CANON_PLAIN.matcher(s).matches()) { sb.append(s); sb.append('"'); return }
 for (int i = 0; i < s.length(); i++) {
 char c = s.charAt(i)
 if (c == ('"' as char)) sb.append('\\"')
@@ -6415,10 +7361,31 @@ if (ref.kind == 'variable' && ref.scope == 'rule' && ref.id instanceof String) {
 }
 return inv
 }
-List rtSlots(Map doc) {
+List rtSlots(Map doc) { return rtSlotsOf(doc, true, true) }
+List rtSlotsOf(Map doc, boolean triggers, boolean waits) {
 Set out = [] as Set
 Map refs = (doc.refs ?: [:])
 Closure idOf = { Object key -> ((Map) refs.get(key))?.id as String }
+if (triggers) rtTriggerSlots(doc, idOf, out)
+if (doc.requiredExpression instanceof Map) rtReqSlots((Map) doc.requiredExpression, idOf, out)
+rtWalkConditions(doc) { Map n -> if (n.type == 'timeSince') rtLeafSlots(n, idOf, out) }
+if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'ruleInvocation' }) out << [RT_LOCATION, RT_INVOKE_EVENT]
+out << [RT_LOCATION, RT_CONTROL_EVENT]
+boolean asks = ((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'rulePaused' && ((Map) it).disabled != true }
+if (!asks) rtWalkConditions(doc) { Map n -> if (n.type == 'rulePaused') asks = true }
+if (asks) out << [RT_LOCATION, RT_PAUSED_EVENT]
+if (!rtActsOnRmRules(doc).isEmpty()) out << [RT_LOCATION, RT_SWITCHED_EVENT]
+boolean waitsFor = false
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
+if (waitsFor) out << [RT_LOCATION, RT_RETURN_EVENT]
+if (waits) {
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+}
+return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
+}
+void rtTriggerSlots(Map doc, Closure idOf, Set out) {
 ((List) (doc.triggers ?: [])).each { Object t ->
 Map trig = t
 if (trig.disabled == true) return
@@ -6438,8 +7405,6 @@ String vid = idOf(k)
 if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIABLE_ATTRIBUTE]
 }
 }
-if (doc.cancelOnFalse == true && doc.requiredExpression instanceof Map) rtLeafSlots((Map) doc.requiredExpression, idOf, out)
-rtWalkConditions(doc) { Map n -> if (n.type == 'timeSince') rtLeafSlots(n, idOf, out) }
 ((List) (doc.triggers ?: [])).each { Object t ->
 if (t instanceof Map && ((Map) t).kind == 'duration') rtLeafSlots((Map) ((Map) t).predicate, idOf, out)
 }
@@ -6450,19 +7415,28 @@ Map trig = t
 if (trig.kind in ['hsmStatus', 'hsmAlert']) out << [RT_LOCATION, trig.kind as String]
 if (trig.kind == 'locationEvent') ((List) (trig.events ?: [])).each { out << [RT_LOCATION, it as String] }
 }
-if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'ruleInvocation' }) out << [RT_LOCATION, RT_INVOKE_EVENT]
-out << [RT_LOCATION, RT_CONTROL_EVENT]
-boolean asks = ((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'rulePaused' && ((Map) it).disabled != true }
-if (!asks) rtWalkConditions(doc) { Map n -> if (n.type == 'rulePaused') asks = true }
-if (asks) out << [RT_LOCATION, RT_PAUSED_EVENT]
-if (!rtActsOnRmRules(doc).isEmpty()) out << [RT_LOCATION, RT_SWITCHED_EVENT]
-boolean waits = false
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waits = true }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waits = true }
-if (waits) out << [RT_LOCATION, RT_RETURN_EVENT]
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
+}
+void rtReqSlots(Map node, Closure idOf, Set out) {
+if (node == null) return
+if (node.of instanceof List) { ((List) node.of).each { if (it instanceof Map) rtReqSlots((Map) it, idOf, out) }; return }
+if (node.of instanceof Map) { rtReqSlots((Map) node.of, idOf, out); return }
+if (node.type == 'mode') { out << [RT_LOCATION, 'mode']; return }
+if (node.type == 'rulePaused') { out << [RT_LOCATION, RT_PAUSED_EVENT]; return }
+if (node.type == 'timeSince' && node.attribute) { String d = idOf(node.ref); if (d != null) out << [d, node.attribute as String] }
+rtLeafSlots(node, idOf, out)
+Closure hubVars
+hubVars = { Object v ->
+if (v instanceof Map) {
+Map m = v
+if (m.ref != null) {
+String vid = idOf(m.ref)
+if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIABLE_ATTRIBUTE]
+else if (vid != null && m.attribute) out << [vid, m.attribute as String]
+}
+m.values().each { if (it instanceof Map) hubVars(it) }
+}
+}
+node.values().each { if (it instanceof Map) hubVars(it) }
 }
 void rtWaitSlots(Map a, Closure idOf, Set out) {
 if (a.type != 'wait') return
@@ -6574,6 +7548,8 @@ return out
 @Field static final int RT_QUEUE_CAP = 4
 @Field static final int RT_PARALLEL_CAP = 4
 @Field static final int RT_MAX_CHALLENGES = 4
+@Field static final List RT_CHALLENGE_SPENT = ['consumed', 'expired']
+@Field static final List RT_CHALLENGE_SPENT_DROP = ['core', 'digest', 'nonce']
 @Field static final int RT_MAX_CANDIDATES = 12
 @Field static final long RT_CANDIDATE_MAX_AGE_MS = 86400000L
 @Field static final int RT_MAX_TOMBSTONES = 20
@@ -6584,8 +7560,13 @@ return out
 @Field static final String RT_WATCHDOG_KEY = 'rtWatchdog'
 @Field static final String RT_LOG_KEY = 'rtLog'
 @Field static final String RT_VERSIONS_KEY = 'rtVersions'
+@Field static final String RT_INDEX_KEY = 'rtIndex'
+@Field static final List RT_STAGING_ONLY = ['claimId', 'challengeId', 'baseRevision', 'prior', 'claim']
 @Field static final int RT_VERSIONS_PER_RULE = 2
 @Field static final String RT_WATCHDOG_CRON = '17 7/15 * * * ?'
+@Field static final int RT_WATCHDOG_SAMPLES = 32
+@Field static final int RT_WATCHDOG_LINES = 16
+@Field static final int RT_WATCHDOG_QUIET_PASSES = 4
 Object rtpCall(Map pp, String name, Object arg) {
 Closure f = (Closure) pp.get(name)
 return f == null ? null : f(arg)
@@ -6929,6 +7910,12 @@ Map e = rtEntry(pp, ruleId)
 if (e != null && e.state != 'removed') return null
 return rtCandidates(pp).reverse().find { ((Map) it).ruleId == ruleId && ((Map) it).doc instanceof Map }
 }
+int rtCandidatesTidy(Map pp) {
+List all = rtCandidates(pp)
+List kept = rtPruneSpent(pp, all)
+if (kept.size() != all.size()) rtpPut(pp, RT_CANDIDATES_KEY, kept)
+return all.size() - kept.size()
+}
 Map rtRemoveCandidate(Map pp, Object id) {
 List all = rtCandidates(pp)
 boolean gone = all.removeAll { ((Map) it).id == id }
@@ -6958,30 +7945,30 @@ String state = cur == null ? null : cur.state as String
 if (!from.contains(state)) return [ok: false, code: 'REGISTRY_STATE', state: state]
 if (fields.expectClaim != null && cur?.claimId != fields.expectClaim) return [ok: false, code: 'REGISTRY_CLAIM', state: state]
 Map next = cur == null ? [ruleId: ruleId] : new LinkedHashMap(cur)
-fields.each { Object k, Object v -> if (k != 'expectClaim') next.put(k, v) }
-if (fields.containsKey('doc')) {
-next.index = rtIndexOf((Map) fields.doc)
-next.remove('doc')
-}
-if (to == 'removed') {
-next.remove('doc')
-next.index = null
-}
+fields.each { Object k, Object v -> if (!(k in ['expectClaim', 'doc', 'index'])) next.put(k, v) }
+Map idx = fields.doc instanceof Map ? rtIndexOf((Map) fields.doc) : fields.index instanceof Map ? fields.index : null
+if (fields.containsKey('doc') || to == 'removed') next.remove('doc')
 next.state = to
 next.updatedAt = rtpNow(pp)
+next = rtSlimEntry(next)
 rules.put(ruleId, next)
 int revision = (reg.revision as int) + 1
 rtpPut(pp, RT_REGISTRY_KEY, [revision: revision, rules: rules])
-if ((to == 'active' || (state == 'staging' && to == 'disabled')) && next.index != null) rtRecordVersion(pp, next)
+if (to == 'removed') rtIndexForget(pp, ruleId)
+else if (idx != null) rtIndexPut(pp, ruleId, next.ruleHash as String, idx)
+if (to == 'active' || (state == 'staging' && to == 'disabled')) {
+Map vi = idx ?: rtIndexStored(pp, next)
+if (vi != null) rtRecordVersion(pp, next, vi)
+}
 if (to == 'removed') rtForgetVersions(pp, ruleId)
 if (to == 'removed') rtPruneTombstones(pp)
 return [ok: true, entry: next, revision: revision]
 }
-void rtRecordVersion(Map pp, Map entry) {
+void rtRecordVersion(Map pp, Map entry, Map idx) {
 Map all = rtpGet(pp, RT_VERSIONS_KEY)
 List list = new ArrayList((List) (all.get(entry.ruleId) ?: []))
 if (list.any { ((Map) it).epoch == entry.epoch && ((Map) it).ruleHash == entry.ruleHash }) return
-list << [epoch: entry.epoch, ruleHash: entry.ruleHash, at: rtpNow(pp), name: ((Map) (entry.index ?: [:])).name]
+list << [epoch: entry.epoch, ruleHash: entry.ruleHash, at: rtpNow(pp), name: idx?.name]
 while (list.size() > RT_VERSIONS_PER_RULE) list.remove(0)
 all.put(entry.ruleId, list)
 rtpPut(pp, RT_VERSIONS_KEY, all)
@@ -7047,10 +8034,90 @@ if (!command) return true
 Map op = schemaOperation(command)
 return op == null ? true : RISK_CLASSES.containsKey(op.risk as String)
 }
-Map rtIndex(Map pp, Map entry) {
+Map rtIndexStore(Map pp) {
+Object v = rtpCall(pp, 'atomicGet', RT_INDEX_KEY)
+return v instanceof Map ? v : [:]
+}
+Map rtIndexStored(Map pp, Map entry) {
 if (entry == null) return null
+Map got = rtIndexStore(pp).get(entry.ruleId as String)
+if (got != null && entry.ruleHash != null && got.h == entry.ruleHash) return got
 if (entry.index instanceof Map) return entry.index
 return entry.doc instanceof Map ? rtIndexOf((Map) entry.doc) : null
+}
+Map rtIndex(Map pp, Map entry) {
+Map got = rtIndexStored(pp, entry)
+if (got != null || entry == null || entry.state == 'removed') return got
+if (entry.childId == null || entry.epoch == null || entry.ruleHash == null) return null
+if (rtpCall(pp, 'skipChild', entry.childId) == true) return null
+Map doc = null
+try {
+Object d = rtpCall(pp, 'child', [entry.childId, 'ruleRetainedDoc', [entry.epoch.toString()]])
+doc = d instanceof Map ? d : null
+} catch (Exception ignored) {
+doc = null
+}
+if (doc == null) return null
+Map idx = rtIndexOf(doc)
+rtIndexPut(pp, entry.ruleId as String, entry.ruleHash as String, idx)
+return rtIndexStored(pp, entry) ?: idx
+}
+void rtIndexPut(Map pp, String ruleId, String ruleHash, Map idx) {
+if (ruleId == null || ruleHash == null || idx == null) return
+Map row = new LinkedHashMap(idx)
+row.remove('h')
+row.h = ruleHash
+Map all = rtIndexStore(pp)
+if (all.get(ruleId) == row) return
+Map next = new LinkedHashMap(all)
+next.put(ruleId, row)
+rtpPut(pp, RT_INDEX_KEY, next)
+}
+void rtIndexForget(Map pp, String ruleId) {
+Map all = rtIndexStore(pp)
+if (!all.containsKey(ruleId)) return
+Map next = new LinkedHashMap(all)
+next.remove(ruleId)
+rtpPut(pp, RT_INDEX_KEY, next)
+}
+Map rtSlimEntry(Map e) {
+Map out = new LinkedHashMap()
+e.each { Object k, Object v ->
+if (v == null || k in ['index', 'repairedAt']) return
+if (e.state != 'staging' && k in RT_STAGING_ONLY) return
+if (k == 'prior' && v instanceof Map) v = ((Map) v).findAll { pk, pv -> pk != 'index' && pv != null }
+out.put(k, v)
+}
+return out
+}
+int rtIndexMoveOut(Map pp) {
+Map reg = rtRegistry(pp)
+Map rules = reg.rules
+Map store = rtIndexStore(pp)
+Map nextStore = null
+Map kept = new LinkedHashMap()
+int moved = 0
+rules.each { Object k, Object v ->
+Map e = v
+Map slim = rtSlimEntry(e)
+if (slim == e) { kept.put(k, v); return }
+moved++
+Map idx = e.index instanceof Map ? e.index : null
+if (idx != null && e.state != 'removed' && e.ruleHash == null) { moved--; kept.put(k, v); return }
+Map have = store.get(k as String)
+if (idx != null && e.state != 'removed' && have?.h != e.ruleHash) {
+if (nextStore == null) nextStore = new LinkedHashMap(store)
+Map row = new LinkedHashMap(idx)
+row.h = e.ruleHash
+nextStore.put(k as String, row)
+}
+kept.put(k, slim)
+}
+if (moved == 0) return 0
+if (nextStore != null) rtpPut(pp, RT_INDEX_KEY, nextStore)
+rtpPut(pp, RT_REGISTRY_KEY, [revision: reg.revision, rules: kept])
+rtLog(pp, [what: 'registrySlimmed', count: moved])
+return moved
 }
 Map rtIndexOf(Map doc) {
 if (!(doc instanceof Map)) return null
@@ -7130,7 +8197,16 @@ message: ("${others.size()} other app(s) also use ${dev}; whether any of them " 
 }
 return out
 }
-Map rtChallenges(Map pp) { return rtpGet(pp, RT_CHALLENGES_KEY) }
+Map rtChallenges(Map pp) {
+Map all = rtpGet(pp, RT_CHALLENGES_KEY)
+((Map) rtRegistry(pp).rules).values().each { Object eo ->
+Map e = eo
+if (e.state != 'staging' || !(e.claim instanceof Map)) return
+String id = ((Map) e.claim).id as String
+if (id != null && !all.containsKey(id)) all.put(id, new LinkedHashMap((Map) e.claim))
+}
+return all
+}
 Map rtChallengeTransition(Map pp, String id, List from, String to, Map fields, String claimId = null) {
 Map all = rtChallenges(pp)
 Map out = rtChallengeApply(all, id, from, to, fields, claimId)
@@ -7153,10 +8229,28 @@ all.remove(id)
 Map next = new LinkedHashMap(ch)
 next.putAll(fields)
 next.state = to
+if (to in RT_CHALLENGE_SPENT) RT_CHALLENGE_SPENT_DROP.each { next.remove(it) }
 all.put(id, next)
 ch = next
 }
 return [ok: true, challenge: ch]
+}
+Map rtChallengeSpent(Map ch) {
+Map out = new LinkedHashMap(ch)
+RT_CHALLENGE_SPENT_DROP.each { out.remove(it) }
+return out
+}
+int rtChallengesSlim(Map pp) {
+Map all = rtpGet(pp, RT_CHALLENGES_KEY)
+int n = 0
+new ArrayList(all.keySet()).each { Object k ->
+Map ch = all.get(k) instanceof Map ? all.get(k) : null
+if (ch == null || !(ch.state in RT_CHALLENGE_SPENT) || !RT_CHALLENGE_SPENT_DROP.any { ch.containsKey(it) }) return
+all.put(k, rtChallengeSpent(ch))
+n++
+}
+if (n > 0) rtpPut(pp, RT_CHALLENGES_KEY, all)
+return n
 }
 void rtVoidClaim(Map pp, Map ch, String claimId, String reason) {
 rtChallengeTransition(pp, ch.id as String, ['claimed'], 'expired', [expiredReason: reason, expiredAt: rtpNow(pp)], claimId)
@@ -7186,7 +8280,7 @@ Map reg = rtRegistry(pp)
 Map entry = ((Map) reg.rules).get(ruleId)
 boolean own = entry != null && entry.state == 'staging' && forClaim != null && entry.claimId == forClaim
 boolean hasActive = entry != null && entry.state in ['active', 'disabled', 'staging']
-int activeBytes = hasActive ? ((rtIndex(pp, entry)?.bytes ?: 0) as int) : 0
+int activeBytes = hasActive && !fast ? ((rtIndex(pp, entry)?.bytes ?: 0) as int) : 0
 Map activeDoc = null
 int baseEpoch = entry != null && entry.state != 'removed' ? ((entry.epoch ?: 0) as int) : 0
 String baseRuleHash = entry != null && entry.state != 'removed' ? ((entry.ruleHash ?: 'none') as String) : 'none'
@@ -7232,6 +8326,32 @@ rtpCall(pp, 'hubPowerAllowed', null) != false))
 refusals.addAll(rtDeviceRefusals(doc, allow))
 proposeActivationBlockers((List) v.findings).each { refusals << rtFinding(it.code as String, it.path as String, it.message as String) }
 if (problem != null) refusals << rtFinding('REVIEW_FAILED', '', problem)
+int reservation = 0
+if (!fast) {
+Map lim = rtLimitRefusals(pp, doc, ruleId, activeBytes)
+refusals.addAll((List) lim.refusals)
+reservation = lim.reservation as int
+}
+Map core = [ruleId: ruleId, candidateId: cand.id,
+ruleHash: (fast || (!presentation && cand.ruleHash != null)) ? (cand.ruleHash as String) : jsonHash(doc, SCHEMA_DEFAULTS),
+renderingHash: presentation ? rtHash(rendering) : '', diffHash: presentation ? rtHash(diff) : '',
+inventoryDigest: presentation ? rtHash([inventory: proposeInventoryDigest(rtInventoryForDigest(inv)), allow: allow]) : '',
+baseEpoch: baseEpoch, baseRuleHash: baseRuleHash, ruleSetRevision: revision,
+engineVersion: "${RT_VERSION}/${COMPILER_VERSION}/${CATALOGUE_VERSION}".toString()]
+List chains = []
+if (withChains && !(fast && pp.get('later') != null)) {
+try { chains = rtChainWarnings(pp, doc, (!withLiveUsers || pp.get('liveUsers') == null) ? null : { Object dv -> rtpCall(pp, 'liveUsers', dv) }) }
+catch (Exception e) { chains = [[kind: 'unavailable', message: "the chain check did not run (${e.message})".toString()]] }
+}
+rtpMark(pp, 'limits')
+return [core: core, refusals: refusals, chainWarnings: chains, findings: v.findings, rendering: rendering, diff: diff, fast: fast,
+simulation: simulation, requiredApprovals: proposeRequiredApprovals((List) v.findings),
+allow: allow, nodes: rtNodeCount(doc), reservation: reservation, activeDoc: activeDoc,
+retryNote: 'Automatic retry is not available in this release: verification still runs, and an unknown result is never sent again.',
+entry: entry]
+}
+Map rtLimitRefusals(Map pp, Map doc, String ruleId, int activeBytes) {
+List refusals = []
 List others = rtCounted(pp, ruleId)
 List pairs = []
 List unreadable = []
@@ -7256,22 +8376,7 @@ refusals << rtFinding('STATE_BUDGET', '', ("this rule and the version it would r
 } else if (reservation > RT_STATE_BYTES) {
 refusals << rtFinding('STATE_BUDGET', '', "the rule needs ${reservation} bytes of stored state - ${parts.docs} for the rule itself and ${parts.working} to run it - over the ${RT_STATE_BYTES} bytes HAI allows per rule in this release".toString())
 }
-Map core = [ruleId: ruleId, candidateId: cand.id, ruleHash: fast ? (cand.ruleHash as String) : jsonHash(doc, SCHEMA_DEFAULTS),
-renderingHash: presentation ? rtHash(rendering) : '', diffHash: presentation ? rtHash(diff) : '',
-inventoryDigest: presentation ? rtHash([inventory: proposeInventoryDigest(rtInventoryForDigest(inv)), allow: allow]) : '',
-baseEpoch: baseEpoch, baseRuleHash: baseRuleHash, ruleSetRevision: revision,
-engineVersion: "${RT_VERSION}/${COMPILER_VERSION}/${CATALOGUE_VERSION}".toString()]
-List chains = []
-if (withChains) {
-try { chains = rtChainWarnings(pp, doc, (!withLiveUsers || pp.get('liveUsers') == null) ? null : { Object dv -> rtpCall(pp, 'liveUsers', dv) }) }
-catch (Exception e) { chains = [[kind: 'unavailable', message: "the chain check did not run (${e.message})".toString()]] }
-}
-rtpMark(pp, 'limits')
-return [core: core, refusals: refusals, chainWarnings: chains, findings: v.findings, rendering: rendering, diff: diff, fast: fast,
-simulation: simulation, requiredApprovals: proposeRequiredApprovals((List) v.findings),
-allow: allow, nodes: rtNodeCount(doc), reservation: reservation, activeDoc: activeDoc,
-retryNote: 'Automatic retry is not available in this release: verification still runs, and an unknown result is never sent again.',
-entry: entry]
+return [refusals: refusals, reservation: reservation]
 }
 String rtInventoryVersion(Map inv) {
 Map vars = [:]
@@ -7284,12 +8389,15 @@ Map slice = new LinkedHashMap(inv ?: [:])
 slice.variables = vars
 return rtHash(slice)
 }
+String rtReceiptVersion(Map pp, Map inv) {
+return rtHash([inventory: rtInventoryVersion(inv), revision: rtRegistry(pp).revision])
+}
 boolean rtCheckedStill(Map pp, Map cand) {
 Object c = rtpCall(pp, 'checked', null)
 if (!(c instanceof Map) || ((Map) c).ruleHash == null || ((Map) c).ruleHash != cand?.ruleHash) return false
 try {
 Map now = rtWithRuleVariables((Map) rtpCall(pp, 'checkedInventory', cand.doc), [cand.doc])
-return now != null && rtInventoryVersion(now) == ((Map) c).inventory
+return now != null && rtReceiptVersion(pp, now) == ((Map) c).inventory
 } catch (Exception e) {
 return false
 }
@@ -7346,6 +8454,16 @@ return found == null ? null : (((Map) found).childId as String)
 Map rtStageChild(Map pp, String ruleId, String childId) {
 String id = childId
 if (id != null && !(rtpCall(pp, 'childExists', id) as boolean)) id = null
+if (id == null) {
+Object spare = rtpCall(pp, 'spareChild', ruleId)
+if (spare != null) {
+Map sb = rtChildBuild(pp, spare as String)
+if (sb.ok) return [ok: true, childId: spare as String]
+String removed = 'removed'
+try { rtpCall(pp, 'removeChild', spare as String) } catch (Exception e) { removed = "not removed: ${e.message}".toString() }
+return rtChildMismatch(pp, ruleId, sb, spare as String, removed)
+}
+}
 String probe = id ?: rtAnyChild(pp)
 if (probe != null) {
 Map b = rtChildBuild(pp, probe)
@@ -7448,18 +8566,13 @@ String nonce = rtpCall(pp, 'newId', 'n') as String
 Map ch = [id: challengeId, candidateId: cand.id, ruleId: ruleId, state: 'claimed', claimId: claimId,
 createdAt: now, claimedAt: now, expiresAt: expiresAt, nonce: nonce, core: core, auto: true,
 startStopped: startStopped, arrive: arrive in RT_ARRIVE_STATES ? arrive : null, digest: rtDigest(core, nonce, expiresAt), binding: binding]
-all.put(challengeId, ch)
-rtpPut(pp, RT_CHALLENGES_KEY, all)
-rtpHook(pp, 'afterClaim')
 Map prior = entry == null || entry.state == 'removed' ? null :
-[state: entry.state, epoch: entry.epoch, ruleHash: entry.ruleHash, index: rtIndex(pp, entry), claimId: entry.claimId]
+[state: entry.state, epoch: entry.epoch, ruleHash: entry.ruleHash, claimId: entry.claimId]
 Map staged = rtRegistryTransition(pp, ruleId, [null, 'active', 'disabled', 'removed'], 'staging',
 [childId: childId, claimId: claimId, challengeId: challengeId, prior: prior, baseRevision: ((Map) review.core).ruleSetRevision,
-epoch: baseEpoch, ruleHash: prior?.ruleHash, index: prior?.index])
-if (!staged.ok) {
-rtVoidClaim(pp, ch, claimId, 'registry moved')
-return rtRefuse(pp, 'REGISTRY_STATE', 'The rule registry changed. Review it again.')
-}
+epoch: baseEpoch, ruleHash: prior?.ruleHash, claim: ch])
+if (!staged.ok) return rtRefuse(pp, 'REGISTRY_STATE', 'The rule registry changed. Review it again.')
+rtpHook(pp, 'afterClaim')
 List devices = rtDeviceIds((Map) cand.doc).findAll { ((List) review.allow).contains(it) }
 rtpMark(pp, 'claim')
 Map res = null
@@ -7469,13 +8582,18 @@ set = rtpCall(pp, 'child', [childId, 'haiSetup', [devices, review.allow, rtpCall
 rtpMark(pp, 'setup')
 if (rtSetupConfirmed(set)) {
 rtpHook(pp, 'beforeStage')
-res = rtpCall(pp, 'child', [childId, 'haiStage', [cand.doc, binding.ruleHash, challengeId, claimId, baseEpoch, expiresAt, rtStageIntent(ch)]])
-rtpMark(pp, 'stage')
+res = rtpCall(pp, 'child', [childId, 'haiStage', [cand.doc, binding.ruleHash, challengeId, claimId, baseEpoch, expiresAt, rtStageIntent(ch), true]])
+rtpMark(pp, res?.commit instanceof Map ? 'stageCommit' : 'stage')
 }
 } catch (Exception e) {
 rtLog(pp, [what: 'stageCallFailed', ruleId: ruleId, message: e.message])
+res = rtSetupConfirmed(set) ? rtStageUnfolded(pp, childId, claimId, baseEpoch,
+[cand.doc, binding.ruleHash, challengeId, claimId, baseEpoch, expiresAt, rtStageIntent(ch), false]) : null
+if (res == null) {
 return [ok: false, code: 'STAGE_UNCONFIRMED', challengeId: challengeId, claimId: claimId,
 message: 'Staging was not confirmed. The runtime reconciles it on the next pass.', chainWarnings: review.chainWarnings]
+}
+rtpMark(pp, 'stageAgain')
 }
 if (!rtSetupConfirmed(set)) return rtSetupRefused(pp, ch, ruleId, claimId, [chainWarnings: review.chainWarnings])
 rtpHook(pp, 'afterStage')
@@ -7485,13 +8603,16 @@ rtRegistryBack(pp, ruleId, claimId)
 return rtRefuse(pp, 'STAGE_REFUSED', "The rule child refused the staged document (${res?.code}).".toString(),
 [chainWarnings: review.chainWarnings])
 }
-Map done = rtDriveCommit(pp, ruleId, childId, claimId, challengeId)
+Map done = rtDriveCommit(pp, ruleId, childId, claimId, challengeId, res.commit instanceof Map ? res.commit : null, cand.doc)
+Closure later = (Closure) pp.get('later')
+if (review.fast == true && later != null) later([what: 'chains', ruleId: ruleId, doc: cand.doc])
 return [ok: true, claimId: claimId, childId: childId, challengeId: challengeId, baseEpoch: baseEpoch, fast: review.fast == true,
 chainWarnings: review.chainWarnings, committed: done.ok == true, epoch: done.epoch,
 message: done.ok == true ? 'Activated.' : 'Staged. The rule child commits it in its own execution.']
 }
-Map rtDriveCommit(Map pp, String ruleId, String childId, String claimId, String challengeId) {
-Map res = null
+Map rtDriveCommit(Map pp, String ruleId, String childId, String claimId, String challengeId, Map folded = null, Map doc = null) {
+Map res = folded
+if (res == null) {
 try {
 res = rtpCall(pp, 'child', [childId, 'haiCommitNow', [claimId]])
 } catch (Exception e) {
@@ -7499,10 +8620,11 @@ rtLog(pp, [what: 'commitCallFailed', ruleId: ruleId, message: e.message])
 return [ok: false, code: 'COMMIT_CALL_FAILED']
 }
 rtpMark(pp, 'commit')
+}
 Map n = res?.ok == true && res.notice instanceof Map ? res.notice : null
 if (n != null && n.claimId == claimId && n.challengeId == challengeId && n.epoch != null && n.ruleHash != null && n.at != null) {
 Map r = rtRecordCommit(pp, [challengeId: challengeId, claimId: claimId, epoch: n.epoch, ruleHash: n.ruleHash,
-at: n.at, disabled: n.disabled == true, driven: true])
+at: n.at, disabled: n.disabled == true, driven: true, doc: doc])
 rtpMark(pp, 'record')
 if (r.ok) return [ok: true, epoch: n.epoch]
 }
@@ -7522,6 +8644,13 @@ rtRegistryRepair(pp, ruleId, s)
 return [ok: false, code: (r.code ?: 'COMMIT_NOT_RECORDED') as String]
 }
 return [ok: true, epoch: s.epoch]
+}
+Map rtStageUnfolded(Map pp, String childId, String claimId, int baseEpoch, List stageArgs) {
+Map s = null
+try { s = rtpCall(pp, 'child', [childId, 'haiRuntimeState', []]) } catch (Exception e) { return null }
+if (s == null || ((Map) s.staged)?.claimId == claimId || ((Map) s.committed)?.claimId == claimId) return null
+if (((s.epoch ?: 0) as int) != baseEpoch) return null
+try { return rtpCall(pp, 'child', [childId, 'haiStage', stageArgs]) } catch (Exception e) { return null }
 }
 void rtRegistryBack(Map pp, String ruleId, String claimId) {
 Map entry = rtEntry(pp, ruleId)
@@ -7545,14 +8674,65 @@ if (!matches) {
 if (ch.state == 'claimed') rtVoidClaim(pp, ch, ch.claimId as String, 'commit did not match the claim')
 return [ok: false, code: 'COMMIT_MISMATCH']
 }
-Map cand = rtCandidate(pp, ch.candidateId)
+Map docIn = report.doc instanceof Map ? report.doc : rtCandidate(pp, ch.candidateId)?.doc
+Closure later = (Closure) pp.get('later')
+if (later != null) {
+Map t = rtRegistryTransition(pp, b.ruleId as String, ['staging'], report.disabled == true ? 'disabled' : 'active',
+[expectClaim: ch.claimId, epoch: report.epoch, ruleHash: report.ruleHash, doc: null, prior: null, childId: b.childId])
+if (!t.ok) return [ok: false, code: (t.code ?: 'REGISTRY_STATE') as String]
+later([what: 'recorded', challenge: new LinkedHashMap(ch), epoch: report.epoch, ruleHash: report.ruleHash,
+ruleId: b.ruleId, consumedAt: rtpNow(pp), doc: docIn, driven: report.driven == true])
+return [ok: true]
+}
 rtChallengeTransition(pp, ch.id as String, ['claimed'], 'consumed', [consumedAt: rtpNow(pp), epoch: report.epoch], ch.claimId as String)
 rtRegistryTransition(pp, b.ruleId as String, ['staging'], report.disabled == true ? 'disabled' : 'active',
-[expectClaim: ch.claimId, epoch: report.epoch, ruleHash: report.ruleHash, doc: report.doc ?: cand?.doc, prior: null, childId: b.childId])
+[expectClaim: ch.claimId, epoch: report.epoch, ruleHash: report.ruleHash, doc: docIn, prior: null, childId: b.childId])
 Map line = [what: 'activated', ruleId: b.ruleId, epoch: report.epoch, claim: ch.claimId]
 if (report.driven == true) line.driven = true
 rtLog(pp, line)
 return [ok: true]
+}
+Map rtRecordAfter(Map pp, Map item) {
+if (item?.what == 'chains') {
+Map d = item.doc instanceof Map ? item.doc : null
+if (d == null) return [chainWarnings: []]
+try { return [chainWarnings: rtChainWarnings(pp, d, null)] } catch (Exception e) { return [chainWarnings: []] }
+}
+Map ch = item?.challenge instanceof Map ? item.challenge : null
+if (ch == null) return [chainWarnings: []]
+long now = rtpNow(pp)
+Map all = rtpGet(pp, RT_CHALLENGES_KEY)
+Map have = all.get(ch.id)
+if (have == null || have.state == 'claimed') {
+Map done = rtChallengeSpent(have ?: ch)
+done.state = 'consumed'
+done.consumedAt = item.consumedAt ?: now
+done.epoch = item.epoch
+all.put(ch.id as String, done)
+}
+Set staging = ((Map) rtRegistry(pp).rules).values().findAll { ((Map) it).state == 'staging' }.collect { ((Map) it).claimId } as Set
+new ArrayList(all.values()).each { Object co ->
+Map c = co
+if (now >= ((c.expiresAt ?: 0L) as long) && (c.state == 'open' || (c.state == 'claimed' && !staging.contains(c.claimId)))) {
+rtChallengeApply(all, c.id as String, [c.state as String], 'expired', [expiredReason: 'timeout', expiredAt: now])
+}
+}
+new ArrayList(all.values()).findAll { ((Map) it).state in ['expired', 'consumed'] }
+.sort { a, x -> ((a.createdAt ?: 0L) as long) <=> ((x.createdAt ?: 0L) as long) }.each { Object co ->
+if (all.size() > RT_MAX_CHALLENGES) all.remove(((Map) co).id)
+}
+rtpPut(pp, RT_CHALLENGES_KEY, all)
+Map doc = item.doc instanceof Map ? item.doc : null
+Map entry = rtEntry(pp, item.ruleId)
+if (doc != null && entry != null && entry.epoch == item.epoch && entry.ruleHash == item.ruleHash) {
+Map idx = rtIndexOf(doc)
+rtIndexPut(pp, item.ruleId as String, item.ruleHash as String, idx)
+if (entry.state in ['active', 'disabled']) rtRecordVersion(pp, entry, idx)
+}
+Map line = [what: 'activated', ruleId: item.ruleId, epoch: item.epoch, claim: ch.claimId]
+if (item.driven == true) line.driven = true
+rtLog(pp, line)
+return [chainWarnings: []]
 }
 @Field static final String RT_STAGE_FAILURE_KEY = 'rtStageFailure'
 Map rtStageFailure(Map pp) { return rtpGet(pp, RT_STAGE_FAILURE_KEY) }
@@ -7655,10 +8835,13 @@ return [ok: false, code: 'NOT_AVAILABLE', state: 'removed', message: 'This rule 
 }
 if (entry.state != 'disabled') return [ok: false, code: 'DEACTIVATE_FIRST', message: 'Stop the rule before removing it. A running rule is not removed.']
 rtpCall(pp, 'removeChild', childId)
+rtpMark(pp, 'removeChild')
 rtRegistryTransition(pp, ruleId, ['disabled'], 'removed', [index: null])
+rtpMark(pp, 'registry')
 rtDropCandidatesFor(pp, ruleId)
 rtLog(pp, [what: 'removed', ruleId: ruleId])
 rtpCall(pp, 'ruleRemoved', ruleId)
+rtpMark(pp, 'rest')
 return [ok: true]
 }
 if (op == 'enable') {
@@ -7763,6 +8946,7 @@ out.paused = rtPausedRuleIds(pp).findAll { named.contains(it) }
 Set acts = rtActsOnRmRules(doc)
 Map sw = acts.isEmpty() ? [:] : (rtpCall(pp, 'rmSwitched', null) ?: [:])
 out.switched = sw.findAll { k, v -> acts.contains(k as String) }
+if (pp.containsKey('shadowWatch')) out.shadowWatch = rtpCall(pp, 'shadowWatch', doc.id) == true
 }
 return out
 }
@@ -7917,11 +9101,18 @@ rtRegistryTransition(pp, ruleId, [e.state], want, [epoch: epoch, ruleHash: s.rul
 rtLog(pp, [what: 'registryRepaired', ruleId: ruleId, epoch: epoch])
 return true
 }
+List rtLastOf(List list, int n) {
+List l = (list ?: [])
+return l.size() > n ? new ArrayList(l.subList(l.size() - n, l.size())) : new ArrayList(l)
+}
 Map rtWatchdog(Map pp) {
 long now = rtpNow(pp)
 rtPruneTombstones(pp)
 try { rtPruneGhosts(pp) } catch (Exception ex) { rtLog(pp, [what: 'pruneFailed', error: ex.toString()]) }
+try { rtIndexMoveOut(pp) } catch (Exception ex) { rtLog(pp, [what: 'slimFailed', error: ex.toString()]) }
 Map prev = rtpGet(pp, RT_WATCHDOG_KEY)
+Object keptAt = rtpCall(pp, 'watchdogAt', null)
+if (keptAt != null && (prev.lastWatchdogAt == null || (keptAt as long) > (prev.lastWatchdogAt as long))) prev.lastWatchdogAt = keptAt as long
 List flags = []
 if (prev.lastWatchdogAt != null) {
 long gap = now - (prev.lastWatchdogAt as long)
@@ -7936,6 +9127,10 @@ List samples = []
 List health = []
 List deferred = []
 int quiet = 0
+Map quietMemo = rtpCall(pp, 'quietMemo', null)
+long quietWindow = RT_WATCHDOG_QUIET_PASSES * RT_WATCHDOG_EVERY_MS - RT_WATCHDOG_EVERY_MS / 2L
+long oldestAnswer = now
+int skipped = 0
 Set waited = ((List) (prev.deferred ?: [])).collect { it as String } as Set
 List entries = ((Map) rtRegistry(pp).rules).values().toList()
 boolean more = rtpCall(pp, 'deferredOnly', null) == true
@@ -7944,10 +9139,21 @@ entries.each { Object eo ->
 Map e = eo
 if (!(e.state in ['active', 'staging'])) return
 if (rtpCall(pp, 'skipChild', e.childId) == true) { deferred << (e.ruleId as String); return }
+String quietSig = "${e.childId}|${e.epoch}|${e.ruleHash}|${e.state}|${allowHash}".toString()
+Map was = quietMemo == null ? null : quietMemo.get(e.ruleId as String)
+if (was != null && was.sig == quietSig && quietWindow > 0L && now - (was.askedAt as long) < quietWindow) {
+lights.put(e.ruleId, was.light)
+quiet++
+skipped++
+long answered = (was.answeredAt ?: was.askedAt) as long
+if (answered < oldestAnswer) oldestAnswer = answered
+return
+}
 if (!(rtpCall(pp, 'childExists', e.childId) as boolean)) { health << [ruleId: e.ruleId, what: 'childLost']; return }
 try {
+int healthBefore = health.size()
 Map r = rtpCall(pp, 'child', [e.childId, 'haiOverdue', [now, allow, now, allowHash]])
-children.put(e.ruleId, [fired: ((List) r.fired).size(), rows: r.rows, blocked: r.blocked, epoch: r.epoch])
+if (((List) r.fired).size() > 0 || r.blocked) children.put(e.ruleId, [fired: ((List) r.fired).size(), rows: r.rows, blocked: r.blocked, epoch: r.epoch])
 if (r.quiet == true) quiet++
 if (r.light instanceof Map) lights.put(e.ruleId, r.light)
 ((List) (r.lateSamples ?: [])).each { Object f -> samples << ([ruleId: e.ruleId] + f) }
@@ -7959,7 +9165,14 @@ if (r.blocked || h?.stateBudget) health << [ruleId: e.ruleId, what: 'STATE_BUDGE
 ((List) r.fired).findAll { (((Map) it).lateMs as long) > RT_RECOVERY_MS }.each {
 health << [ruleId: e.ruleId, what: 'RECOVERY_OBJECTIVE_EXCEEDED', lateMs: ((Map) it).lateMs]
 }
+if (quietMemo != null) {
+if (r.quiet == true && ((r.rows ?: 0) as int) == 0 && !r.blocked && r.light instanceof Map && health.size() == healthBefore) {
+long phase = was == null ? (Math.abs((e.ruleId as String).hashCode()) % RT_WATCHDOG_QUIET_PASSES) * RT_WATCHDOG_EVERY_MS : 0L
+quietMemo.put(e.ruleId as String, [sig: quietSig, light: r.light, askedAt: now - phase, answeredAt: now])
+} else quietMemo.remove(e.ruleId as String)
+}
 } catch (Exception ex) {
+if (quietMemo != null) quietMemo.remove(e.ruleId as String)
 health << [ruleId: e.ruleId, what: 'childError', message: ex.message]
 }
 }
@@ -7970,12 +9183,18 @@ health = ((List) (prev.health ?: [])) + health
 flags = ((List) (prev.flags ?: [])) + flags
 quiet += ((prev.quiet ?: 0) as int)
 }
-Map rec = [lastWatchdogAt: now, passMs: rtpNow(pp) - now, children: children, flags: flags,
-samples: keep.size() > 64 ? keep.subList(keep.size() - 64, keep.size()) : keep,
-health: health, healthy: health.isEmpty(), quiet: quiet]
+int healthCount = health.size()
+Map shown = children.size() > RT_WATCHDOG_LINES ? children.take(RT_WATCHDOG_LINES) : children
+Map rec = [lastWatchdogAt: now, passMs: rtpNow(pp) - now, children: shown, flags: rtLastOf(flags, RT_WATCHDOG_LINES),
+samples: rtLastOf(keep, RT_WATCHDOG_SAMPLES),
+health: rtLastOf(health, RT_WATCHDOG_LINES), healthy: healthCount == 0, quiet: quiet]
+if (healthCount > RT_WATCHDOG_LINES) rec.healthMore = healthCount - RT_WATCHDOG_LINES
+if (children.size() > RT_WATCHDOG_LINES) rec.childrenMore = children.size() - RT_WATCHDOG_LINES
 if (!deferred.isEmpty()) rec.deferred = deferred
-rtpPut(pp, RT_WATCHDOG_KEY, rec)
-return rec + [lights: lights]
+Map same = new LinkedHashMap(rec); ['lastWatchdogAt', 'passMs', 'passTotalMs', 'tailMs'].each { same.remove(it) }
+Map before = new LinkedHashMap(prev); ['lastWatchdogAt', 'passMs', 'passTotalMs', 'tailMs'].each { before.remove(it) }
+if (prev.isEmpty() || same != before || rtpCall(pp, 'watchdogKeep', rec) != true) rtpPut(pp, RT_WATCHDOG_KEY, rec)
+return rec + [lights: lights, skipped: skipped, oldestAnswer: oldestAnswer]
 }
 void rtPruneGhosts(Map pp) {
 List ids = null
@@ -7997,6 +9216,7 @@ Map rtRemoveStoppingFirst(Map pp, String ruleId) {
 Map e = rtEntry(pp, ruleId)
 if (e?.state == 'active') {
 Map stopped = rtRuleOp(pp, ruleId, 'disable')
+rtpMark(pp, 'disable')
 if (stopped?.ok != true) {
 return [ok: false, code: (stopped?.code ?: 'NOT_STOPPED') as String,
 message: ('The rule could not be stopped, so it was not removed' + (stopped?.message ? ": ${stopped.message}" : '.')).toString()]
@@ -8004,12 +9224,25 @@ message: ('The rule could not be stopped, so it was not removed' + (stopped?.mes
 }
 return rtRuleOp(pp, ruleId, 'remove')
 }
-String rtAnnounceMark(Map pp, Map lights, Object lastSubmit) {
-List reg = ((Map) rtRegistry(pp).rules).values().collect { Object o -> Map e = o; [e.ruleId, e.state, e.epoch, e.ruleHash] }
-return jsonHash([reg: reg.collect { it.collect { v -> v == null ? '' : v.toString() } },
-lights: (lights ?: [:]).collect { k, v -> [k as String, (((Map) v).mark ?: '') as String] }.sort { it[0] },
-at: lastSubmit?.at == null ? '' : lastSubmit.at.toString()]).take(16)
+boolean rtRemoveDefers(Map entry, boolean stopFirst) {
+return entry != null && (entry.state == 'disabled' || (entry.state == 'active' && stopFirst))
 }
+String rtAnnounceMark(Map pp, Map lights, Object lastSubmit) {
+List reg = ((Map) rtRegistry(pp).rules).values().collect { Object o -> Map e = o; [e.ruleId, e.state, e.epoch, e.ruleHash].collect { v -> v == null ? '' : v.toString() } }
+List lit = (lights ?: [:]).collect { k, v -> [k as String, (((Map) v).mark ?: '') as String] }.sort { it[0] }
+String at = lastSubmit?.at == null ? '' : lastSubmit.at.toString()
+StringBuilder fp = new StringBuilder(at)
+reg.each { List r -> fp.append('\u0001').append(r.join('\u0002')) }
+fp.append('\u0004')
+lit.each { List r -> fp.append('\u0001').append(r.join('\u0002')) }
+String text = fp.toString()
+Map seen = RT_MARK_MEMO.get('mark')
+if (seen != null && seen.text == text) return seen.mark as String
+String mark = jsonHash([reg: reg, lights: lit, at: at]).take(16)
+RT_MARK_MEMO.put('mark', [text: text, mark: mark])
+return mark
+}
+@Field static final java.util.concurrent.ConcurrentHashMap RT_MARK_MEMO = new java.util.concurrent.ConcurrentHashMap()
 String rtInlinePhase(Map pp, Object candidateId, Object ruleId) {
 boolean claimed = ((Map) rtChallenges(pp)).values().any { Object o ->
 Map ch = o
@@ -8347,6 +9580,24 @@ return out
 Map tlPruneChildLinks(Map links, Collection liveChildIds) {
 Set live = liveChildIds.findAll { it != null }.collect { it as String } as Set
 return (links ?: [:]).findAll { k, v -> live.contains(k as String) }
+}
+List tlSummaryPartialRows(Collection entries, List paused, Closure nameOf) {
+return tlNewestFirst(entries).collect { Object eo ->
+Map e = eo
+[id: e.ruleId, name: nameOf.call(e), state: e.state, version: e.epoch, ruleHash: ((e.ruleHash ?: '') as String).take(12),
+paused: e.state == 'active' && (paused ?: []).contains(e.ruleId as String), recent: [], changedAt: e.updatedAt]
+}
+}
+List tlSummaryUnread(List rows, Map cache, List paused = []) {
+return ((List) (rows ?: [])).collect { Object o ->
+Map r = o
+if (cache?.containsKey(r.id as String)) return r
+Map out = new LinkedHashMap(r)
+out.remove('readable')
+out.remove('invocable')
+out.paused = r.state == 'active' && (paused ?: []).contains(r.id as String)
+return out
+}
 }
 Map tlSummaryCompose(List rules, long now) {
 return [v: 1, at: now, rules: rules, digest: jsonHash([rules: rules]).take(16)]
@@ -8884,4 +10135,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '6e483aefbb9b2e37'
+@Field static final String CHECKER_BUILD = 'c69380252d7d9b9c'

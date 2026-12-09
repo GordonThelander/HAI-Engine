@@ -37,8 +37,8 @@ path('/migration/api/dryrun') { action: [POST: 'migrationDryRunPost'] }
 path('/migration/api/shadow') { action: [POST: 'migrationShadowPost'] }
 path('/migration/api/rule') { action: [GET: 'migrationRuleGet'] }
 }
-def installed() { migrationInit(); runIn(3, 'migrationAccessSync') }
-def updated() { migrationInit(); runIn(3, 'migrationAccessSync') }
+def installed() { migrationInit(); runIn(3, 'migrationAccessSync'); migDriftSchedule(true) }
+def updated() { migrationInit(); runIn(3, 'migrationAccessSync'); migDriftSchedule(true) }
 void migrationRotateToken() {
 String before = state.accessToken as String
 state.remove('accessToken')
@@ -128,7 +128,7 @@ d = migrationShadowVerified(evt)
 if (d == null) { log.debug "HAI Migration: dropped a shadow light for ${evt.value} that HAI did not sign"; return }
 }
 if (!(d.s instanceof Map) || d.rule == null) return
-Map s = ((Map) d.s).findAll { k, v -> k in ['l', 'n', 'm', 'd', 'p', 'miss', 'last', 'since', 'w', 'g', 'u', 'ub', 'nt', 'mt', 'nw', 'nn', 'ws', 'e', 'o', 'qm', 'gm'] }
+Map s = ((Map) d.s).findAll { k, v -> k in ['l', 'n', 'm', 'd', 'p', 'miss', 'last', 'since', 'w', 'g', 'u', 'ub', 'nt', 'mt', 'nw', 'nn', 'ws', 'e', 'o', 'qm', 'gm', 'rest'] }
 if (s.w != null) s.w = (s.w as String).take(160)
 Map had = state.shadow instanceof Map ? state.shadow : [:]
 if (had.get(d.rule as String) == s) return
@@ -138,6 +138,7 @@ keep.put(d.rule as String, s)
 while (keep.size() > MIGRATION_SHADOW_KEEP) keep.remove(keep.keySet().iterator().next())
 state.shadow = keep
 migrationShadowHandOver()
+if (s.rest != null) migRecopySettled(d.rule as String, s)
 }
 void migrationShadowHandOver() {
 try { parent?.haiShadowLightsPut(haiShadowLights()) } catch (Exception e) { log.warn "HAI Migration: the clones' lights were not handed to HAI Engine (${e.message})" }
@@ -205,6 +206,11 @@ return migrationRespond([ok: true, assess: state.assess])
 def migrationAssessDone(evt) {
 Object v = null
 try { v = new groovy.json.JsonSlurper().parseText("${evt?.value ?: ''}") } catch (Exception e) { return }
+Map ask = state.driftAsk instanceof Map ? state.driftAsk : null
+if (v instanceof Map && ask != null && ((Map) v).requestId == ask.requestId) {
+if (((Map) v).pending != true) { state.remove('driftAsk'); runIn(5, 'migDriftPoll', [overwrite: true]) }
+return
+}
 Map cur = state.assess instanceof Map ? new LinkedHashMap((Map) state.assess) : null
 if (!(v instanceof Map) || cur == null || ((Map) v).requestId != cur.requestId) return
 Map ans = new LinkedHashMap((Map) v)
@@ -214,6 +220,7 @@ cur.progress = ans
 cur.waitMs = ASSESS_WAIT_ALL_MS
 } else {
 cur.done = ans
+runIn(5, 'migDriftPoll', [overwrite: true])
 }
 state.assess = cur
 }
@@ -243,7 +250,7 @@ Map out
 try { out = parent.haiMigrationCall('dryRun', [ruleId: pair.haiRuleId]) }
 catch (Exception e) { out = [ok: false, message: "The dry run could not run (${e.message}).".toString()] }
 if (out?.scenarios instanceof List) {
-parent.haiMigrationRecord(migRecord(pairs, rmId, pair.rmName as String, [op: 'dryRun', ok: out.ok == true], now()))
+parent.haiMigrationRecord(migRecord(pairs, rmId, pair.rmName as String, [op: 'dryRun', ok: out.ok == true], now()), null, null, pairs)
 }
 return render(status: 200, contentType: 'application/json', data: groovy.json.JsonOutput.toJson((out ?: [:]) + [rmId: rmId]))
 }
@@ -324,11 +331,37 @@ return [ok: false, code: 'MIGRATION_CONTRACT_MISMATCH',
 message: ("This HAI Migration needs a HAI Engine that speaks migration contract ${EXPECTED_ENGINE_CONTRACT}; " +
 "this Engine speaks ${c instanceof Number ? c : 'an older version'}. Update the one that is older.").toString()]
 }
+@Field static final java.util.concurrent.ConcurrentHashMap MIGRATION_PAGE_CACHE = new java.util.concurrent.ConcurrentHashMap()
 def migrationPageGet() {
-render(status: 200, contentType: 'text/html', data: migrationPage({ Object n -> downloadHubFile(n as String) }))
+String key = 'page:' + MIGRATION_PAGE_SHA256
+String page = (String) MIGRATION_PAGE_CACHE.get(key)
+boolean good = page != null
+if (!good) {
+byte[] b = null
+try { b = downloadHubFile(MIGRATION_PAGE_FILE) } catch (Exception e) { b = null }
+String h = b == null ? null : java.security.MessageDigest.getInstance('SHA-256').digest(b).collect { String.format('%02x', it) }.join('')
+good = h == MIGRATION_PAGE_SHA256
+page = good ? new String(b, 'UTF-8') : migrationPageChecked(b)
+if (good) MIGRATION_PAGE_CACHE.put(key, page)
+}
+if (!good) return render(status: 200, contentType: 'text/html', data: page, headers: ['Cache-Control': 'no-store, must-revalidate'])
+String tag = "\"${MIGRATION_PAGE_SHA256.take(16)}\"".toString()
+if (migRequestHeader('If-None-Match') == tag) {
+return render(status: 304, contentType: 'text/html', data: '', headers: ['Cache-Control': 'private, no-cache', 'ETag': tag])
+}
+return render(status: 200, contentType: 'text/html', data: page, headers: ['Cache-Control': 'private, no-cache', 'ETag': tag])
+}
+String migRequestHeader(String name) {
+Object hs = null
+try { hs = request?.headers } catch (Exception e) { hs = null }
+if (!(hs instanceof Map)) return null
+Object v = ((Map) hs).find { k, x -> k != null && k.toString().equalsIgnoreCase(name) }?.value
+if (v instanceof List) v = ((List) v).isEmpty() ? null : ((List) v)[0]
+return v == null ? null : v.toString()
 }
 def migrationStateGet() {
 migrationAssessSubscribe(false)
+migDriftSchedule(false)
 try {
 return migrationRespond(migrationGatherState())
 } catch (Throwable t) {
@@ -374,14 +407,16 @@ message: "No rule in round ${req.round} can take that step now.".toString()])
 }
 Map many = migApplyMany(rows, op, migrationPlat(reads)) + [skipped: skipped]
 Map pairs = migPairs([migPairs: ((Map) parent.haiMigrationFacts(true)).pairs])
+Map base = pairs
 ((List) many.done).each { Object d ->
 Map e = d
 pairs = migRecord(pairs, e.rmId as String, e.rmName as String,
 [ok: true, op: op, phase: e.phase, haiId: e.haiId, heldReason: e.heldReason, rmPrint: e.rmPrint,
 testedAt: e.testedAt], now())
 }
-parent.haiMigrationRecord(pairs)
+parent.haiMigrationRecord(pairs, null, null, base)
 if (op == 'clone') migNoteRefusals(((List) many.done) + ((List) many.failed), rows)
+if (op == 'clone' && many.done) migDriftArm()
 return migrationRespond(many + [state: migrationRowsAfter(wanted, reads)])
 }
 String rmId = wanted[0]
@@ -397,11 +432,15 @@ return migrationRespond((got ?: [ok: false]) + [state: migrationRowsAfter(wanted
 }
 if (req.upgrades instanceof List) row = row + [upgrades: ((List) req.upgrades).collect { it as String }]
 if (req.by != null) row = row + [testedBy: (req.by as String)]
+long pressedAt = now()
 Map out = migApply(row, op, migrationPlat(reads))
+if (op == 'recopy' && out != null) migRecopyNote(rmId, row, out, pressedAt, false)
+if (op == 'clone' && out?.ok) migDriftArm()
 if (out?.ok) {
 Map pairs = migPairs([migPairs: ((Map) parent.haiMigrationFacts(true)).pairs])
 parent.haiMigrationRecord(migRecord(pairs, rmId, row.rmName as String, out, now()), rmId,
-op == 'switchOver' || out.rmWasPaused == true ? Boolean.TRUE : (op == 'switchBack' && out.confirmed == true ? Boolean.FALSE : null))
+op == 'switchOver' || out.rmWasPaused == true ? Boolean.TRUE : (op == 'switchBack' && out.confirmed == true ? Boolean.FALSE : null),
+pairs)
 }
 if (op == 'clone' && out != null) migNoteRefusals([out + [rmId: rmId]], [row])
 return migrationRespond((out ?: [:]) + [state: migrationRowsAfter(wanted, reads)])
@@ -504,13 +543,15 @@ Map many
 try { many = migApplyMany(rows, job.op as String, migrationPlat(reads), rows.size()) }
 catch (Throwable t) { many = [done: [], failed: rows.collect { [rmId: it.rmId, rmName: it.rmName, ok: false, message: t.message as String] }] }
 Map pairs = migPairs([migPairs: ((Map) parent.haiMigrationFacts(true)).pairs])
+Map base = pairs
 ((List) many.done).each { Object d ->
 Map e = d
 pairs = migRecord(pairs, e.rmId as String, e.rmName as String,
 [ok: true, op: job.op, phase: e.phase, haiId: e.haiId, heldReason: e.heldReason, rmPrint: e.rmPrint, testedAt: e.testedAt], now())
 }
-parent.haiMigrationRecord(pairs)
+parent.haiMigrationRecord(pairs, null, null, base)
 if (job.op == 'clone') migNoteRefusals(((List) many.done) + ((List) many.failed), rows)
+if (job.op == 'clone' && many.done) migDriftArm()
 (((List) many.done) + ((List) many.failed)).each { Object o ->
 Map e = o
 Map line = [rmId: e.rmId, rmName: e.rmName, ok: e.ok == true]
@@ -559,11 +600,14 @@ try { src = request?.requestSource as String } catch (Exception e) { src = null 
 return src != null && src.toLowerCase() == 'cloud'
 }
 @Field static final java.util.concurrent.ConcurrentHashMap MIGRATION_DECODE_CACHE = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap MIG_VOCAB = new java.util.concurrent.ConcurrentHashMap()
 @Field static final long MIGRATION_DECODE_TTL_MS = 120000L
+@Field static final long MIGRATION_DECODE_STAMPED_TTL_MS = 1800000L
 void migrationDecodeCachePrune(long now) {
 MIGRATION_DECODE_CACHE.keySet().toList().each { Object k ->
 Map e = MIGRATION_DECODE_CACHE.get(k)
-if (e == null || !(e.at instanceof Long) || now - (Long) e.at > MIGRATION_DECODE_TTL_MS) MIGRATION_DECODE_CACHE.remove(k)
+long limit = e != null && (e.key as String)?.contains('|fm|') ? MIGRATION_DECODE_STAMPED_TTL_MS : MIGRATION_DECODE_TTL_MS
+if (e == null || !(e.at instanceof Long) || now - (Long) e.at > limit) MIGRATION_DECODE_CACHE.remove(k)
 }
 }
 @Field static final java.util.concurrent.ConcurrentHashMap MIGRATION_FM_LIST = new java.util.concurrent.ConcurrentHashMap()
@@ -655,12 +699,15 @@ String text = (String) texts.get(ch)
 String key = stamp != null ? "${name}|fm|${stamp}".toString()
 : "${name}|${text == null ? -1 : text.length()}|${text == null ? 0 : text.hashCode()}".toString()
 Map hit = MIGRATION_DECODE_CACHE.get(name)
-if (hit != null && hit.key == key) return hit.out
+if (hit != null && hit.key == key) {
+if (stamp != null) MIGRATION_DECODE_CACHE.put(name, [key: hit.key, out: hit.out, at: at])
+return hit.out
+}
 if (text == null && heads.containsKey(ch)) text = migrationDownload(name)
 String parsed = text
 Map files = [readLocalFile: { String n -> n == name ? parsed : null }]
 Map out = detail ? hamDetail(files, ch) : hamDecode(files, ch)
-Map made = hamSettled(out + [sourceFile: name, sourceVersion: migrationAppVersion(text), sourceChannel: ch])
+Map made = hamSettled(out + [sourceFile: name, sourceVersion: migrationAppVersion(text), sourceChannel: ch, readKey: key])
 MIGRATION_DECODE_CACHE.put(name, [key: key, out: made, at: at])
 return made
 }
@@ -731,8 +778,146 @@ if (!(r.warnings instanceof List)) r.warnings = []
 }
 if (full && left.size() != kept.size()) state.migRefused = left
 }
+@Field static final String DRIFT_NIGHTLY_CRON = '0 30 3 * * ?'
+@Field static final int DRIFT_SCHEDULE = 1
+@Field static final int DRIFT_KEEP = 300
+void migDriftSchedule(boolean force) {
+if (!force && state.driftScheduled == DRIFT_SCHEDULE) return
+try {
+schedule(DRIFT_NIGHTLY_CRON, 'migDriftNightly')
+state.driftScheduled = DRIFT_SCHEDULE
+} catch (Exception e) { log.warn "HAI Migration: the 03:30 check of copies against Rule Machine was not scheduled (${e.message})" }
+}
+void migDriftArm() {
+if (state.driftPoll == true) return
+try { runEvery1Hour('migDriftPoll'); state.driftPoll = true }
+catch (Exception e) { log.warn "HAI Migration: the hourly check of copies against Rule Machine was not armed (${e.message})" }
+}
+def migDriftNightly() {
+Map facts = null
+try { facts = parent.haiMigrationFacts(true) } catch (Exception e) { return }
+if (migrationContractRefusal(facts) != null || migPairs([migPairs: facts.pairs]).isEmpty()) return
+migDriftArm()
+Map am = state.assessAm instanceof Map ? state.assessAm : null
+if (migrationAssessUnavailable(am) != null) {
+log.debug 'HAI Migration: no Automation Map to read Rule Machine rules from, so copies are not compared tonight'
+return
+}
+if (state.amAutoScan == null) {
+try { Map d = migrationDecode(true); if (d?.ok == true) state.amAutoScan = d.autoScanEnabled == true } catch (Throwable t) { }
+}
+if (state.amAutoScan == true) return
+if (migrationAssessOutstanding() != null) return
+String rid = "drift-${now()}".toString()
+state.driftAsk = [requestId: rid, at: now()]
+sendLocationEvent(name: ASSESS_REQUEST_EVENT, value: groovy.json.JsonOutput.toJson([requestId: rid, appId: am.appId, all: true]),
+isStateChange: true, descriptionText: 'HAI Migration asked Automation Map for its nightly reading, to keep HAI copies in step with Rule Machine')
+}
+def migDriftPoll() { migDriftCheck(false) }
+def migDriftNow() { migDriftCheck(true) }
+void migDriftCheck(boolean force) {
+if (((Map) (state.migJob ?: [:])).state == 'running') return
+Map stamps = migrationFileStamps(now())
+String key = stamps == null ? null : ['production', 'dev'].collect { String c -> String n = hamDetailFileFor(c); "${n}=${stamps.get(n)}" }.join(';')
+if (!force && key != null && key == state.driftStamp) return
+Map facts = null
+try { facts = parent.haiMigrationFacts(true) } catch (Exception e) { return }
+if (migrationContractRefusal(facts) != null) return
+Map pairs = migPairs([migPairs: facts.pairs])
+if (pairs.isEmpty()) {
+if (state.driftPoll == true) { unschedule('migDriftPoll'); state.remove('driftPoll') }
+if (key != state.driftStamp) state.driftStamp = key
+return
+}
+Map detail = null
+try { detail = migrationDecode(true) } catch (Throwable t) { log.warn "HAI Migration: copies not compared with Rule Machine: Automation Map's decode could not be read (${t.message})"; return }
+if (detail?.ok == true && state.amAutoScan != (detail.autoScanEnabled == true)) state.amAutoScan = detail.autoScanEnabled == true
+List due = migDriftDue(pairs, detail, state.migRecopy)
+if (!due.isEmpty()) {
+Map reads = [:]
+Map gathered = migrationGatherState(due, reads)
+if (gathered?.ok == false) { log.warn "HAI Migration: copies not compared with Rule Machine (${gathered.message})"; return }
+due.each { Object id ->
+Map row = ((List) (gathered.rows ?: [])).find { ((Map) it).rmId == (id as String) }
+if (row != null) migDriftRecopyOne(row, reads)
+}
+}
+if (key != state.driftStamp) state.driftStamp = key
+}
+void migDriftRecopyOne(Map row, Map reads) {
+String rmId = row.rmId as String
+if (!((List) (row.warnings ?: [])).any { ((Map) it).kind == 'drift' }) return
+long t0 = now()
+if (row.edited == true) { migRecopyNote(rmId, row, [ok: false, outcome: 'edited'], t0); return }
+Map out = migApply(row, 'recopy', migrationPlat(reads))
+migRecopyNote(rmId, row, out ?: [ok: false, message: 'no answer'], t0)
+}
+void migRecopyNote(String rmId, Map row, Map out, long from, boolean record = true) {
+String outcome = out.ok == true ? ((out.outcome ?: 'checking') as String) : ((out.outcome ?: 'failed') as String)
+if (out.ok == true) {
+if (record) {
+try {
+Map pairs = migPairs([migPairs: ((Map) parent.haiMigrationFacts(true)).pairs])
+parent.haiMigrationRecord(migRecord(pairs, rmId, row.rmName as String, out, now()), null, null, pairs)
+} catch (Exception e) { log.warn "HAI Migration: the updated copy of ${row.rmName ?: rmId} was not recorded (${e.message})" }
+}
+log.info "HAI Migration: updated the HAI copy of ${row.rmName ?: rmId} from its changed Rule Machine rule (${outcome == 'checking' ? 'stopped, checking against Rule Machine' : outcome == 'running' ? 'running' : 'no change to what it does'})"
+} else if (outcome == 'failed') {
+log.warn "HAI Migration: the HAI copy of ${row.rmName ?: rmId} was not updated from its changed Rule Machine rule: ${out.message}"
+}
+Map kept = new LinkedHashMap((Map) (state.migRecopy ?: [:]))
+kept.remove(rmId)
+kept.put(rmId, [at: now(), from: from, haiId: row.haiId as String, outcome: outcome, print: row.rmPrint as String,
+why: out.ok == true ? null : ((out.message ?: (outcome == 'edited' ? null : 'no reason given')) as String)?.take(240)])
+while (kept.size() > DRIFT_KEEP) kept.remove(kept.keySet().iterator().next())
+state.migRecopy = kept
+}
+void migRecopySettled(String haiId, Map s) {
+Map kept = state.migRecopy instanceof Map ? state.migRecopy : null
+if (kept == null || s?.rest == null) return
+String rmId = kept.find { k, v -> v instanceof Map && ((Map) v).haiId == haiId && ((Map) v).outcome == 'checking' }?.key as String
+if (rmId == null) return
+Map rec = new LinkedHashMap((Map) kept.get(rmId))
+if (s.since instanceof Number && rec.from instanceof Number && (s.since as long) < (rec.from as long)) return
+String rest = s.rest as String
+if (!(rest in ['green', 'red', 'grey'])) return
+rec.outcome = rest == 'green' ? 'matched' : rest == 'red' ? 'differed' : 'unchecked'
+rec.why = rest == 'red' ? (s.w as String) : rest == 'grey' ? (s.g as String) : null
+Map next = new LinkedHashMap(kept)
+next.put(rmId, rec)
+state.migRecopy = next
+try {
+Map base = migPairs([migPairs: ((Map) parent.haiMigrationFacts(true)).pairs])
+Map pairs = new LinkedHashMap(base)
+Map p = pairs.get(rmId) instanceof Map ? new LinkedHashMap((Map) pairs.get(rmId)) : null
+if (p?.containsKey('watch')) { p.remove('watch'); pairs.put(rmId, p); parent.haiMigrationRecord(pairs, null, null, base) }
+} catch (Exception e) { log.warn "HAI Migration: the watch mark of ${rmId} was not cleared (${e.message})" }
+}
+void migMarkRecopy(List rows, boolean full) {
+Map kept = state.migRecopy instanceof Map ? state.migRecopy : null
+if (!kept) return
+TimeZone tz = null
+try { tz = location.timeZone } catch (Exception e) { tz = null }
+Map left = [:]
+rows.each { Object o ->
+Map r = o
+Map rec = kept.get(r.rmId as String)
+if (rec == null) return
+if (r.haiId == null || r.haiMissing == true) return
+left.put(r.rmId as String, rec)
+r.recopy = [at: rec.at, outcome: rec.outcome, why: rec.why]
+r.recopyLine = migRecopyLine(rec, tz)
+Map drift = ((List) (r.warnings ?: [])).find { ((Map) it).kind == 'drift' }
+if (drift != null && rec.outcome in ['failed', 'edited'] && r.recopyLine) drift.message = (r.recopyLine + '.') as String
+}
+if (full && left.size() != kept.size()) state.migRecopy = left
+}
 Map migrationGatherState(Collection only = null, Map reads = null) {
 boolean reuse = reads != null && reads.containsKey('decode')
+long started = now()
+Map tick = [at: started]
+Map ms = new LinkedHashMap()
+Closure lap = { String k -> long n = now(); ms.put(k, n - (tick.at as long)); tick.at = n }
 state.migStep = 'the Rule Machine rule list'
 List rmRows = []
 String rmListWhy = null
@@ -746,8 +931,10 @@ log.warn "HAI Migration: Rule Machine's rule list could not be read (${rmListWhy
 }
 if (reads != null) { reads.rmRows = rmRows; reads.rmListWhy = rmListWhy }
 }
+lap('rule list')
 state.migStep = 'HAI Engine'
 Map facts = parent.haiMigrationFacts()
+lap('Engine')
 Map refused = migrationContractRefusal(facts)
 if (refused != null) { state.migStep = null; return refused }
 if (facts.appsComplete == true && facts.checked instanceof List) {
@@ -760,6 +947,7 @@ List checked = facts.checked instanceof List ? facts.checked : paused
 Map haiRules = (facts.haiRules ?: [:])
 state.migStep = "Automation Map's summary decode"
 Map decode = reuse ? reads.decode : migrationDecode(false)
+lap('summary decode')
 state.migStep = "Automation Map's detailed decode"
 Map detail = reuse ? reads.detail : null
 String detailWhy = reuse ? (String) reads.detailWhy : null
@@ -772,6 +960,7 @@ detailWhy = ((t instanceof Error ? 'the hub stopped the read' : 'the read failed
 log.warn "HAI Migration: ${detailWhy}"
 }
 }
+lap('detail decode')
 boolean amGone = false
 if (!reuse && facts.appsComplete == true && facts.checked instanceof List) {
 Map kept = migDecodeInstalled(decode, facts.checked)
@@ -792,8 +981,13 @@ try { parent.haiAutomationMapSeen(seen); state.amSeenSent = seen } catch (Throwa
 }
 if (reads != null && !reuse) reads.putAll([decode: decode, detail: detail, detailWhy: detailWhy])
 state.migStep = 'building the rows'
-Set vocab = null
-try { vocab = rmVocabulary() } catch (Throwable t) { vocab = null }
+Map rowsMs = new LinkedHashMap()
+long tv = now()
+Set vocab = (Set) MIG_VOCAB.get('v')
+if (vocab == null) {
+try { vocab = rmVocabulary(); MIG_VOCAB.put('v', vocab) } catch (Throwable t) { vocab = null }
+}
+rowsMs.vocabulary = now() - tv
 Map limits = new LinkedHashMap((Map) (facts.limits ?: [:]))
 if (detail?.ok == true && detail.disabledDevices instanceof List) {
 limits.disabled = (((List) limits.disabled ?: []) + ((List) detail.disabledDevices).collect { it.toString() }).unique()
@@ -801,9 +995,16 @@ limits.disabled = (((List) limits.disabled ?: []) + ((List) detail.disabledDevic
 Map st = migState(rmRows, paused, pairs, haiRules, decode, vocab, now(),
 detail?.ok == true ? detail : null, facts.allowed, limits, checked,
 facts.stopped instanceof List ? facts.stopped : [],
-facts.disabled instanceof List ? facts.disabled : [], only)
+facts.disabled instanceof List ? facts.disabled : [], only, rowsMs)
+lap('rows')
 migMarkRefused((List) (st.rows ?: []), only == null)
 migMarkEdited((List) (st.rows ?: []))
+migMarkRecopy((List) (st.rows ?: []), only == null)
+if (!reuse && detail?.ok == true && state.amAutoScan != (detail.autoScanEnabled == true)) state.amAutoScan = detail.autoScanEnabled == true
+if (only == null && ((List) (st.rows ?: [])).any { Object ro -> Map r = ro
+((List) (r.warnings ?: [])).any { ((Map) it).kind == 'drift' } && r.edited != true && !(((Map) (r.recopy ?: [:])).outcome in ['failed', 'edited']) }) {
+runIn(2, 'migDriftNow', [overwrite: true])
+}
 Map shadows = state.shadow instanceof Map ? state.shadow : [:]
 List stale = []
 ((List) (st.rows ?: [])).each { Object ro -> Map r = ro
@@ -853,9 +1054,45 @@ if (facts.pausedWhy) {
 ((List) st.notes) << ("Whether each Rule Machine rule is paused could not be read: ${facts.pausedWhy}. " +
 'Rules without a reading say not checked.').toString()
 }
+lap('finishing')
+log.info migTimingLine(now() - started, ms, facts.timing instanceof Map ? facts.timing : null, rmRows.size(), only, reuse,
+migRowsTiming(rowsMs, (ms.rows ?: 0L) as long))
+((List) (facts.goneNotes instanceof List ? facts.goneNotes : [])).each { ((List) st.notes) << (it as String) }
 return st
 }
+String migRowsTiming(Map t, long total) {
+if (t == null || t.isEmpty()) return null
+List parts = []
+long known = 0L
+Closure ms = { String k -> (t.get(k) ?: 0L) as long }
+long a = ms('assess')
+List inner = ['convert', 'conditions', 'coupling', 'fingerprint'].findAll { t.containsKey(it) }.collect { "${it} ${ms(it)}" }
+parts << "assess ${a} for ${(t.get('assess rules') ?: 0)} rules${inner ? ' (' + inner.join(', ') + ')' : ''}".toString()
+parts << "reused ${ms('reused')} for ${(t.get('reused rules') ?: 0)} rules".toString()
+known += a + ms('reused')
+['repair notes', 'ops', 'order', 'plan', 'vocabulary'].each { String k -> parts << "${k} ${ms(k)}".toString(); known += ms(k) }
+parts << "other ${Math.max(0L, total - known)}".toString()
+return parts.join(', ')
+}
+String migTimingLine(long total, Map ms, Map engine, int rules, Collection only, boolean reuse, String rows = null) {
+String parts = ms.collect { k, v ->
+String inner = k == 'Engine' && engine ? ' [' + engine.collect { a, b -> "${a} ${b}" }.join(', ') + ']' :
+k == 'rows' && rows ? ' [' + rows + ']' : ''
+"${k} ${v}${inner}"
+}.join(', ')
+String what = only != null ? "rows for ${only.size()} pressed rule${only.size() == 1 ? '' : 's'}${reuse ? ' (reads reused)' : ''}" : 'rule list'
+return "HAI Migration: ${what} read in ${total} ms for ${rules} rules (${parts})".toString()
+}
+Map migRmStatus(Object rmId) {
+Map got = null
+httpGet([uri: "http://127.0.0.1:8080/installedapp/statusJson/${rmId}".toString(),
+contentType: 'application/json', timeout: 10]) { resp ->
+if (resp?.status == 200 && resp.data instanceof Map) got = resp.data
+}
+return got
+}
 Map migrationPlat(Map reads = null) {
+Map statusSeen = [:]
 return [
 rmAction : { Map c ->
 try { RMUtils.sendAction((List) c.ids, c.action as String, app.label, '5.0'); return [ok: true] }
@@ -869,14 +1106,15 @@ return out?.refused instanceof Map
 ? [ok: false, code: out.code, message: migRefusalWords((Map) out.refused, out.doc), renames: out.renames]
 : out
 },
-rmPausedNow: { Object rmId -> (Boolean) ((Map) parent.haiMigrationCall('rmPausedNow', [rmId: rmId]))?.paused },
+rmPausedNow: { Object rmId ->
+Map st = migRmStatus(rmId)
+statusSeen.clear()
+if (st != null) statusSeen.put(rmId as String, st)
+return st == null ? null : migRmPausedFrom(st)
+},
 rmPrivateBoolean: { Object rmId ->
-Boolean pb = null
-httpGet([uri: "http://127.0.0.1:8080/installedapp/statusJson/${rmId}".toString(),
-contentType: 'application/json', timeout: 10]) { resp ->
-if (resp?.status == 200) pb = migPrivateBooleanFrom(resp.data)
-}
-return pb
+Map st = statusSeen.get(rmId as String) ?: migRmStatus(rmId)
+return st == null ? null : migPrivateBooleanFrom(st)
 },
 setBoolean: { Map c -> parent.haiMigrationCall('setBoolean', c) },
 now : { Object unused -> now() },
@@ -1377,6 +1615,9 @@ if (t.condition != null) {
 Map bare = new LinkedHashMap(t); bare.remove('condition')
 return "${renderTrigger(doc, bare)}, if ${renderCondition(doc, (Map) t.condition)}".toString()
 }
+return rTriggerWords(doc, t) + rNowBracket(doc, t)
+}
+String rTriggerWords(Map doc, Map t) {
 switch (t.kind) {
 case 'deviceAttribute':
 String who = rName(doc, t.ref)
@@ -1395,7 +1636,7 @@ String verb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', re
 .get(t.action ?: 'pushed') ?: (t.action as String)
 return "button ${t.number} on ${rName(doc, t.ref)} is ${verb}".toString()
 case 'schedule':
-String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${t.date}" : " on ${t.date}") :
+String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${rDateSaid(t.date as String, false)}" : " on ${rDateSaid(t.date as String)}") :
 (t.days ? " on ${((List) t.days).collect { RENDER_DAYS[it] ?: it }.join(', ')}" : '')
 return "it is ${rTimeSpec(t.at, t.offsetMinutes, doc)}${on}".toString()
 case 'periodic':
@@ -1411,7 +1652,7 @@ return "its end point is called"
 case 'rulePaused':
 return "${rName(doc, t.ref)} is ${t.value == false ? 'resumed' : 'paused'}".toString()
 case 'hsmStatus':
-return t.to ? "HSM's status changes to ${((List) t.to).join(' or ')}".toString() : "HSM's status changes"
+return t.to ? "HSM's status changes to ${rHsmSaid((List) t.to)}".toString() : "HSM's status changes"
 case 'hsmAlert':
 return t.alerts ? "HSM raises a ${((List) t.alerts).join(' or ')} alert".toString() : 'HSM raises any alert'
 case 'locationEvent':
@@ -1448,12 +1689,12 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 String what = c.attribute == null ? 'anything' : (c.containsKey('value') ? "${c.attribute} ${c.value}".toString() : c.attribute as String)
-return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}".toString()
+return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
-return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}".toString()
+return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
-Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : ((x as String).size() == 5 ? "${x} (every year)".toString() : x as String) }
-return c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()
+Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : rDateSaid(x as String) }
+return (c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()) + rNowBracket(doc, c)
 case 'deviceAttribute':
 List keys = []
 if (c.ref) keys << c.ref
@@ -1469,11 +1710,11 @@ Map word = c.everyday instanceof String ? EVERYDAY_WORDS.get(c.everyday) : null
 if (word != null) {
 String how = c.op == 'matches' ? "by what ${lead} reports".toString()
 : "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${c.attribute == 'illuminance' ? ' lux' : ''}".toString()
-return "it is ${word.say} (${how})${fresh}".toString()
+return "it is ${word.say} (${how})${fresh}${rNowBracket(doc, c)}".toString()
 }
-return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}".toString()
+return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}${rNowBracket(doc, c)}".toString()
 case 'variable':
-return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}".toString()
+return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${rNowBracket(doc, c)}".toString()
 case 'mode':
 List names = coreModeNames(doc, c)
 if (names.isEmpty()) {
@@ -1481,16 +1722,20 @@ boolean chose = c.refs instanceof List && !((List) c.refs).isEmpty() || c.ref !=
 return chose ? 'the mode is (a mode this rule does not declare)' : 'the mode is (no mode chosen)'
 }
 String last = names.last() as String
-return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}".toString()
+return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}${rNowBracket(doc, c)}".toString()
 case 'timeWindow':
-return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}".toString()
+Map nw = rNowWindowOf(doc, c)
+String fromAt = nw?.from != null ? " (${nw.from})" : ''
+String over = nw?.overnight ? 'window runs overnight' : null
+String toAt = nw?.to != null ? " (${nw.to}${over ? '; ' + over : ''})" : (over ? " (${over})" : '')
+return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)}${fromAt} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}${toAt}".toString()
 case 'rulePaused':
-return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}".toString()
+return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 return (c.value == 'timeout' ? 'the wait before this step gave up'
 : 'the wait before this step ended on what it was waiting for')
 case 'hsmStatus':
-return "HSM's status is ${((List) (c.value ?: [])).join(' or ')}".toString()
+return "HSM's status is ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
 List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "it was started by ${started.join(' or ')}".toString()
@@ -1506,10 +1751,43 @@ String said = renderTrigger(doc, t)
 if (t.kind == 'button') return said.replaceFirst(/ is (\S+)$/, ' being $1')
 return "the trigger \"${said}\"".toString()
 }
+@Field static final String RENDER_NOW = '_now'
+@Field static final Map RENDER_HSM_WORDS = [armedAway: 'Armed away', armingAway: 'Arming away', armedHome: 'Armed home',
+armingHome: 'Arming home', armedNight: 'Armed night', armingNight: 'Arming night', disarmed: 'Disarmed', allDisarmed: 'All disarmed']
+@Field static final List RENDER_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+'October', 'November', 'December']
+String rDateSaid(String d, boolean yearly = true) {
+java.util.regex.Matcher m = (d ?: '') =~ /^(?:(\d{4})-)?(\d{2})-(\d{2})$/
+if (!m.matches()) return d
+int mo = m.group(2) as int
+if (mo < 1 || mo > 12) return d
+String said = "${m.group(3) as int} ${RENDER_MONTHS[mo - 1]}".toString()
+return m.group(1) != null ? "${said} ${m.group(1)}".toString() : (yearly ? "${said} (every year)".toString() : said)
+}
+String rHsmSaid(List values) {
+return values.collect { Object v ->
+String w = (RENDER_HSM_WORDS[v?.toString()] ?: v?.toString()) as String
+w ? w.substring(0, 1).toLowerCase() + w.substring(1) : w
+}.join(' or ')
+}
+String rNowBracket(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).note : null
+if (!(f instanceof Closure)) return ''
+String n = null
+try { n = (String) ((Closure) f).call(doc, node) } catch (Exception e) { n = null }
+return n == null ? '' : " (${n})".toString()
+}
+Map rNowWindowOf(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).window : null
+if (!(f instanceof Closure)) return null
+try { return ((Closure) f).call(doc, node) } catch (Exception e) { return null }
+}
 @Field static final int MIG_CONFIRM_TRIES = 3
 @Field static final long MIG_CONFIRM_GAP_MS = 250L
 @Field static final String MIGRATION_PAGE_FILE = 'hai-migration.html'
-@Field static final String MIGRATION_PAGE_SHA256 = '397064acf90a3781a469678cc9029aab12f7b9b46713d7e6a3a7530206ba55ce'
+@Field static final String MIGRATION_PAGE_SHA256 = '0b6c786234bec30c6dca2b314a7c4d854a15ab2c1bc7ba7ac0b79164ae5fd0dd'
 @Field static final String MIG_PROV_OK = 'ok'
 @Field static final String MIG_PROV_PARTIAL = 'partial'
 @Field static final String MIG_PROV_ABSENT = 'absent'
@@ -1610,7 +1888,8 @@ switchOver : 'Switch over: pause the RM rule and activate the HAI copy',
 switchBack : 'Switch back: deactivate the HAI copy and resume the RM rule',
 deleteClone : 'Delete the HAI copy',
 deleteOriginal: 'Delete the Rule Machine rule',
-markTested : 'Mark the HAI copy as tested'
+markTested : 'Mark the HAI copy as tested',
+recopy : 'Update the HAI copy from the Rule Machine rule'
 ]
 Map migPairs(Object st) {
 Object p = st instanceof Map ? ((Map) st).migPairs : null
@@ -1622,8 +1901,11 @@ return "/installedapp/configure/${rmId}".toString()
 List migRows(List rmRows, Collection pausedIds, Map pairs, Map haiRules,
 Map decode = null, Collection known = null, Map detail = null, Collection allowed = null,
 Map limits = null, Collection checkedIds = null, Collection stoppedIds = null,
-Collection disabledIds = null, Collection onlyIds = null) {
+Collection disabledIds = null, Collection onlyIds = null, Map timing = null) {
 Set only = onlyIds == null ? null : ((Collection) onlyIds).collect { it.toString() } as Set
+Map aux = [sIdx: migRuleIndex(decode), dIdx: migRuleIndex(detail),
+rIdx: detail?.ok == true ? rmRulesIndex((List) (detail.rules ?: [])) : null, timing: timing]
+Map kept = migAssessKept(decode, detail, known, allowed, limits)
 Set disabled = ((disabledIds ?: []) as Collection).collect { it.toString() } as Set
 Set paused = ((pausedIds ?: []) as Collection).collect { it.toString() } as Set
 Set checked = checkedIds == null ? null : ((Collection) checkedIds).collect { it.toString() } as Set
@@ -1635,6 +1917,11 @@ Map pair = ((pairs ?: [:]).get(rmId) ?: [:])
 String haiId = pair.haiRuleId as String
 Map hai = haiId == null ? null : ((haiRules ?: [:]).get(haiId))
 if (hai?.state == 'removed') hai = null
+Map orphan = null
+if (haiId == null && rmId != null) {
+Map o = ((haiRules ?: [:]).get(('rm:' + rmId).toString()))
+if (o != null && o.state != 'removed' && o.state != 'held') orphan = o
+}
 boolean rmDisabled = disabled.contains(rmId)
 Boolean rmPaused = rmDisabled ? false : paused.contains(rmId) ? true : (checked == null || checked.contains(rmId) ? false : null)
 boolean rmStopped = !rmDisabled && rmPaused == false && stopped.contains(rmId)
@@ -1657,9 +1944,25 @@ phase : (pair.phase ?: 'none') as String,
 rmWasPaused: pair.rmWasPaused == true,
 live : haiId == null || rmPaused == null ? null : migLive(rmPaused || rmStopped || rmDisabled, haiActive)
 ]
+if (orphan != null) {
+row.unpairedHaiId = ('rm:' + rmId).toString()
+row.unpairedState = orphan.state as String
+row.unpairedLive = rmPaused == null ? null : migLive(rmPaused || rmStopped || rmDisabled, orphan.state == 'active')
+}
 if (only == null || only.contains(rmId)) {
-row.putAll(migAssess(decode, rmId, known, detail, allowed, limits))
-Map selfRule = hamRule(detail, rmId)
+long t0 = migClock()
+Object had = kept == null || rmId == null ? null : kept.get(rmId)
+if (had instanceof Map) {
+row.putAll((Map) hamSettled(had))
+migTime(timing, 'reused', t0, 1)
+} else {
+Map a = migAssess(decode, rmId, known, detail, allowed, limits, aux)
+if (kept != null && rmId != null && kept.size() < MIG_ASSESS_CACHE_MAX) kept.put(rmId, hamSettled(a))
+row.putAll(a)
+migTime(timing, 'assess', t0, 1)
+}
+long t1 = migClock()
+Map selfRule = migIndexed((Map) aux.dIdx, rmId)
 Set fixes = rmRestartRepairTargets(selfRule)
 boolean onlyRepairs = !fixes.isEmpty() && ((List) (selfRule?.steps ?: [])).every { Object so ->
 Map s = so
@@ -1668,6 +1971,7 @@ return s.kind != 'action' || (rmSetsPbTrue(s) && !((List) (s.ruleTargets ?: []))
 if (onlyRepairs && fixes.every { Object t -> ((Map) ((pairs ?: [:]).get(t as String) ?: [:])).phase == 'switched' }) {
 row.repairNote = 'Every rule this one repairs now runs in HAI, so it repairs nothing. It can stay paused.'
 }
+migTime(timing, 'repair notes', t1, 0)
 }
 if (hai?.state == 'held' && pair.heldReason) {
 if (!(row.warnings instanceof List)) row.warnings = []
@@ -1677,7 +1981,7 @@ message: "The copy could not go on the hub: ${pair.heldReason}. Once that is fix
 if (haiId != null && hai != null && pair.rmPrint && row.rmPrint && pair.rmPrint != row.rmPrint) {
 if (!(row.warnings instanceof List)) row.warnings = []
 ((List) row.warnings) << [kind: 'drift', names: [], blocking: false,
-message: 'The Rule Machine rule has changed since its HAI copy was made, so the copy still does what the rule used to. Delete the HAI copy and Copy again to bring it up to date.']
+message: 'The Rule Machine rule has changed since its HAI copy was made, so the copy still does what the rule used to. HAI updates the copy itself after Automation Map\'s next scan, keeping it stopped or running as it is now; Update the clone does it now.']
 }
 if (haiId != null && pair.testedAt != null) { row.testedAt = pair.testedAt; row.testedBy = pair.testedBy }
 if (haiId != null && pair.dryRunAt != null) { row.dryRunAt = pair.dryRunAt; row.dryRunOk = pair.dryRunOk == true }
@@ -1690,13 +1994,52 @@ if (!(row.warnings instanceof List)) row.warnings = []
 message: "The HAI copy's last run went wrong: ${hai.lastRunProblem}. If it happens again, Switch back to Rule Machine.".toString()]
 }
 }
+long t2 = migClock()
 row.ops = migOps(row)
+migTime(timing, 'ops', t2, 0)
 return row
 }
 }
+@Field static final java.util.concurrent.ConcurrentHashMap MIG_ASSESS_CACHE = new java.util.concurrent.ConcurrentHashMap()
+@Field static final int MIG_ASSESS_CACHE_MAX = 400
+Map migAssessKept(Map decode, Map detail, Collection known, Collection allowed, Map limits) {
+if (decode?.readKey == null || (detail != null && detail.readKey == null)) return null
+String key = [decode.readKey, decode.ok, decode.code, detail?.readKey, detail?.ok,
+known == null ? 'none' : "${known.size()}:${known.hashCode()}",
+allowed == null ? 'none' : migKeyText(allowed), migKeyText(limits)].join('|')
+Map set = MIG_ASSESS_CACHE.get('set')
+if (set == null || set.key != key) {
+set = [key: key, rules: new java.util.concurrent.ConcurrentHashMap()]
+MIG_ASSESS_CACHE.put('set', set)
+}
+return set.rules
+}
+String migKeyText(Object v) {
+if (v instanceof Map) return '{' + ((Map) v).collect { k, x -> "${k}=${migKeyText(x)}".toString() }.sort().join(',') + '}'
+if (v instanceof Collection) return '[' + ((Collection) v).collect { migKeyText(it) }.sort().join(',') + ']'
+return String.valueOf(v)
+}
+Map migRuleIndex(Map decode) {
+if (decode == null || decode.ok != true) return [:]
+return rmRulesIndex((List) (decode.rules ?: [])).byId
+}
+Map migIndexed(Map idx, Object ruleId) {
+if (idx == null || idx.isEmpty()) return null
+String want = ruleId == null ? null : ruleId.toString().trim()
+if (want == null || want.isEmpty()) return null
+String bare = want.startsWith('a') ? want.substring(1) : want
+return rmFirstById(idx, [want, 'a' + bare, bare])
+}
+long migClock() { return new Date().getTime() }
+void migTime(Map timing, String k, long t0, int n) {
+if (timing == null) return
+timing.put(k, ((timing.get(k) ?: 0L) as long) + (migClock() - t0))
+if (n > 0) timing.put(k + ' rules', ((timing.get(k + ' rules') ?: 0) as int) + n)
+}
 Map migAssess(Map decode, Object rmId, Collection known, Map detail = null, Collection allowed = null,
-Map limits = null) {
-Map rule = hamRule(decode, rmId)
+Map limits = null, Map aux = null) {
+Map timing = aux?.timing
+Map rule = aux != null ? migIndexed((Map) aux.sIdx, rmId) : hamRule(decode, rmId)
 if (rule == null) {
 return [verdict: null, verdictReasons: [], complexity: null,
 decoded: decode != null && decode.ok == true ? false : null,
@@ -1704,7 +2047,8 @@ unread: decode != null && decode.ok == true,
 amUninstalled: decode != null && decode.ok != true && decode.code == 'HAM_UNINSTALLED']
 }
 Map conds = null
-Map dRule = hamRule(detail, rmId)
+Map dRule = aux != null ? migIndexed((Map) aux.dIdx, rmId) : hamRule(detail, rmId)
+long tc = migClock()
 if (dRule != null) {
 Map built = rmConditions(dRule)
 int uses = ((List) (dRule.conditions ?: [])).size()
@@ -1715,7 +2059,10 @@ conds = built.ok == true
 rendered: uses == 0 ? null : rmRendered(dRule, built.node)]
 : [ok: false, count: uses, code: built.code, message: built.message]
 }
-Map coupling = dRule == null ? null : rmCoupling(dRule, (detail?.rules ?: []))
+migTime(timing, 'conditions', tc, 0)
+long tk = migClock()
+Map coupling = dRule == null ? null : rmCoupling(dRule, (detail?.rules ?: []), aux?.rIdx)
+migTime(timing, 'coupling', tk, 0)
 Map cov = hamCoverage(rule, known)
 List reasons = new ArrayList((List) (cov.reasons ?: []))
 if (conds != null) reasons << (conds.message as String)
@@ -1780,7 +2127,9 @@ message: ("This rule uses ${names.size() == 1 ? 'a device' : names.size() + ' de
 Map rebuild = null
 boolean devicesBlocked = warnings.any { ((Map) it).kind == 'devices' }
 if (dRule != null && conds?.ok == true && !devicesBlocked) {
+long tr = migClock()
 Map made = migRebuildCached(dRule, detail, limits)
+migTime(timing, 'convert', tr, 0)
 rebuild = made.ok == true
 ? [ok: true, triggers: made.triggers, steps: made.steps,
 invoked: made.invoked == true, skipped: made.skipped, behaviour: made.behaviour]
@@ -1827,7 +2176,10 @@ if (emptyWhy != null) {
 verdict = 'empty'
 reasons = [emptyWhy]
 }
-return [verdict: verdict, verdictReasons: reasons, unmapped: cov.missing, rmPrint: migPrint(dRule),
+long tp = migClock()
+String print = migPrint(dRule)
+migTime(timing, 'fingerprint', tp, 0)
+return [verdict: verdict, verdictReasons: reasons, unmapped: cov.missing, rmPrint: print,
 conditions: conds, rebuild: rebuild, coupling: coupling, warnings: warnings,
 complexity: hamComplexity(rule, known), decoded: rule.hasDecodedFlow == true,
 steps: rule.stepCount, engine: rule.engine, rmNameSeen: rule.name]
@@ -1842,10 +2194,12 @@ return java.security.MessageDigest.getInstance('SHA-256').digest(text.getBytes('
 Map migRebuildCached(Map dRule, Map detail, Map limits) {
 String file = detail == null ? null : [detail.sourceFile, detail.writtenAt, detail.generatedAt, detail.sourceVersion].join('|')
 String key = null
-if (file != null && (detail.writtenAt != null || detail.generatedAt != null)) {
+if (detail?.readKey != null) file = 'read|' + (detail.readKey as String)
+if (file != null && (detail.readKey != null || detail.writtenAt != null || detail.generatedAt != null)) {
 if (MIG_REBUILD_CACHE.get('file') != file) { MIG_REBUILD_CACHE.clear(); MIG_REBUILD_CACHE.put('file', file) }
 String one = null
-try { one = jsonHash(dRule) } catch (Exception e) { one = null }
+if (detail.readKey != null) one = dRule?.id == null ? null : 'id:' + (dRule.id as String)
+else { try { one = jsonHash(dRule) } catch (Exception e) { one = null } }
 if (one != null) key = "${one}|${((Collection) (limits?.hubAddresses ?: [])).join(',')}".toString()
 }
 Object had = key == null ? null : MIG_REBUILD_CACHE.get(key)
@@ -1860,7 +2214,7 @@ Map kept = made.ok == true
 ? [ok: true, triggers: ((List) made.doc.triggers).size(), steps: ((List) made.doc.actions).size(), invoked: made.invoked == true,
 skipped: made.skipped, behaviour: made.behaviour, hubPower: made.hubPower, perm: migPermissionFacts((Map) made.doc)]
 : [ok: false, code: made.code, message: made.message]
-if (key != null && MIG_REBUILD_CACHE.size() < MIG_REBUILD_CACHE_MAX) MIG_REBUILD_CACHE.put(key, kept)
+if (key != null && (MIG_REBUILD_CACHE.size() < MIG_REBUILD_CACHE_MAX || MIG_REBUILD_CACHE.containsKey(key))) MIG_REBUILD_CACHE.put(key, kept)
 return kept
 }
 Map migPermissionFacts(Map doc) {
@@ -1925,7 +2279,9 @@ boolean cloned = row.haiId != null && !row.haiMissing
 Map rb = row.rebuild
 boolean held = cloned && row.haiState == 'held'
 List blocks = ((List) (row.warnings ?: [])).findAll { ((Map) it).blocking == true }
-out.clone = (!cloned || held) && !blocks.isEmpty()
+out.clone = !cloned && row.unpairedHaiId != null
+? migOp(false, 'HAI already has a clone of this rule, but no longer has it paired with this rule. Open it in the editor rather than cloning again.')
+: (!cloned || held) && !blocks.isEmpty()
 ? migOp(false, blocks.collect { ((Map) it).message }.join(' '))
 : held
 ? migOp(true, null)
@@ -1980,6 +2336,18 @@ out.deleteClone = held
 : cloned
 ? migOp(true, null)
 : migOp(false, row.haiMissing == true ? 'The HAI copy this rule was paired with has already been deleted.' : 'There is no HAI copy of this rule.')
+boolean drifted = ((List) (row.warnings ?: [])).any { ((Map) it).kind == 'drift' }
+out.recopy = !cloned
+? migOp(false, 'There is no HAI copy of this rule to update.')
+: held
+? migOp(false, 'The HAI copy is held, not on the hub. Clone it again instead.')
+: !drifted
+? migOp(false, 'The HAI copy already matches the Rule Machine rule.')
+: !blocks.isEmpty()
+? migOp(false, blocks.collect { ((Map) it).message }.join(' '))
+: rb?.ok != true
+? migOp(false, ((rb?.message ?: ((Map) row.conditions)?.message) ?: 'The Rule Machine rule as it is now cannot be rebuilt as an HAI rule.') as String)
+: migOp(true, null)
 out.deleteOriginal = migOp(false, 'HAI never deletes a Rule Machine rule. Open the rule in Rule Machine and delete it there when you are ready.')
 out.markTested = !cloned
 ? migOp(false, 'There is no HAI copy of this rule to test yet.')
@@ -2009,6 +2377,7 @@ if (op == 'switchOver') return migSwitch(row, plat, true)
 if (op == 'switchBack') return migSwitch(row, plat, false)
 if (op == 'clone') return migClone(row, plat)
 if (op == 'deleteClone') return migDeleteClone(row, plat)
+if (op == 'recopy') return migRecopy(row, plat)
 if (op == 'markTested') {
 String by = ((row.testedBy ?: '') as String).trim().take(40)
 return [ok: true, op: op, testedAt: migNow(plat), testedBy: by ?: 'you',
@@ -2068,14 +2437,92 @@ Map src = made.decodeSource instanceof Map ? made.decodeSource : null
 String readAt = src == null ? null : migLater(src.writtenAt as String, src.scanAt as String)
 String from = src == null ? '' :
 (" It reflects ${src.channel == 'dev' ? 'the Dev' : src.channel == 'production' ? 'the production' : 'the'} " +
-"Automation Map's reading of this rule, made ${migAgeWords(readAt, migNow(plat))}; if the rule was edited " +
-'in Rule Machine after that, scan again and copy again.').toString()
+"Automation Map's reading of this rule, made ${migAgeWords(readAt, migNow(plat))}; if the rule is edited " +
+'in Rule Machine later, HAI updates the copy after Automation Map\'s next scan.').toString()
 return [ok: true, op: 'clone', phase: 'cloned', candidateId: kept.candidateId, haiId: made.doc?.id, rmPrint: row.rmPrint,
 skipped: skipped, stopped: stopped == null ? null : stopped.ok == true, unconfirmed: unconfirmed,
 heldReason: refused ? ((stopped.message ?: stopped.code ?: 'no reason given') as String) : null,
 decodeChannel: src?.channel, decodeReadAt: readAt,
 message: ("A copy was made. It is not running: the Rule Machine rule is still the one in charge " +
 'until you switch over.' + held + pending + note + from).toString()]
+}
+Map migRecopy(Map row, Map plat) {
+Map made = migCall(plat, 'rebuildRule', [rmId: row.rmId, upgrades: (row.upgrades instanceof List) ? row.upgrades : []])
+if (made?.ok != true) {
+return [ok: false, op: 'recopy', code: (made?.code as String) ?: 'MIGRATION_REBUILD',
+message: ('The copy was not updated: ' + ((made?.message as String) ?: 'HAI could not rebuild this rule just now.')).toString()]
+}
+if (made.hubPower != null && made.hubPowerChosen != true) {
+return [ok: false, op: 'recopy', code: 'MIGRATION_HUB_POWER',
+message: 'The copy was not updated: the rule now reboots or shuts down your hub, so HAI asks first. Delete the copy and clone it again with "Copy it anyway" ticked if you want that.']
+}
+made.doc = migDropNullFields(made.doc)
+Map kept = migCall(plat, 'importRule', [doc: made.doc])
+if (kept?.ok != true) {
+return [ok: false, op: 'recopy', code: (kept?.code as String) ?: 'MIGRATION_IMPORT',
+message: ('The copy was not updated: ' + ((kept?.message as String) ?: 'HAI could not keep the new copy.')).toString()]
+}
+boolean trial = row.phase != 'switched' && row.live != MIG_LIVE_HAI && row.haiState != 'active'
+Map put = migCall(plat, 'activateStopped', [candidateId: kept.candidateId, watch: trial])
+if (put?.ok != true && put?.code == 'ALREADY_ACTIVE') {
+return [ok: true, op: 'recopy', haiId: made.doc?.id, rmPrint: row.rmPrint, outcome: 'unchanged',
+message: 'The Rule Machine change does not change what the copy does, so the copy stays as it is.']
+}
+boolean unconfirmed = put != null && put.ok != true && put.unconfirmed == true
+if (put == null || (put.ok != true && !unconfirmed)) {
+String why = put?.refused instanceof Map ? migRefusalWords((Map) put.refused, put.doc) : ((put?.message ?: put?.code ?: 'the hub refused it') as String)
+return [ok: false, op: 'recopy', code: (put?.code as String) ?: 'MIGRATION_REFUSED',
+message: ("The copy was not updated, so it still does what the rule used to: ${why.replaceAll(/[.\s]+$/, '')}.").toString()]
+}
+return [ok: true, op: 'recopy', haiId: made.doc?.id, rmPrint: row.rmPrint, outcome: trial ? 'checking' : 'running',
+unconfirmed: unconfirmed,
+message: (trial
+? 'The copy is updated from the Rule Machine rule as it is now. It is still stopped, and it checks itself against Rule Machine\'s runs until it has matched three times.'
+: 'The copy is updated from the Rule Machine rule as it is now, and it keeps running.') +
+(unconfirmed ? ' It is being set up on the hub; this page reads it again in a few seconds.' : '')]
+}
+List migDriftDue(Map pairs, Map detail, Map recopies = null) {
+if (detail?.ok != true || !(detail.rules instanceof List) || !pairs) return []
+Map byId = [:]
+((List) detail.rules).each { Object o ->
+String id = (o instanceof Map ? ((Map) o).id : null) as String
+if (id != null) byId.put(id.startsWith('a') ? id.substring(1) : id, o)
+}
+List out = []
+pairs.each { Object k, Object v ->
+Map p = v instanceof Map ? v : null
+if (p?.haiRuleId == null || !p.rmPrint) return
+String rmId = ((p.rmId ?: k) as String)
+Map dRule = byId.get(rmId.startsWith('a') ? rmId.substring(1) : rmId)
+if (dRule == null) return
+String print = migPrint(dRule)
+if (print == null || print == p.rmPrint) return
+Map last = ((recopies ?: [:]).get(rmId))
+if (last != null && last.outcome in ['failed', 'edited'] && last.print == print) return
+out << rmId
+}
+return out
+}
+String migRecopyLine(Map rec, TimeZone tz) {
+if (!(rec?.at instanceof Number)) return null
+java.text.SimpleDateFormat t = new java.text.SimpleDateFormat('HH:mm')
+java.text.SimpleDateFormat d = new java.text.SimpleDateFormat('d MMM yyyy')
+t.setTimeZone(tz ?: TimeZone.getTimeZone('UTC'))
+d.setTimeZone(tz ?: TimeZone.getTimeZone('UTC'))
+Date at = new Date(rec.at as long)
+String when = "at ${t.format(at)} on ${d.format(at)}".toString()
+String why = rec.why ? ((rec.why as String).replaceAll(/[.\s]+$/, '')) : null
+switch (rec.outcome) {
+case 'checking': return "Updated from Rule Machine ${when}; checking against Rule Machine".toString()
+case 'matched': return "Updated from Rule Machine ${when}; matched".toString()
+case 'differed': return "Updated from Rule Machine ${when}; did not match: ${why ?: 'see its runs'}".toString()
+case 'unchecked': return "Updated from Rule Machine ${when}; cannot be checked against Rule Machine${why ? ': ' + why : ''}".toString()
+case 'running': return "Updated from Rule Machine ${when}; running on HAI".toString()
+case 'unchanged': return "Checked against Rule Machine ${when}; the change does not change what the copy does".toString()
+case 'edited': return "Rule Machine changed (seen ${when}), but the copy was changed in the editor, so HAI did not replace it. Update the clone to bring it up to date".toString()
+case 'failed': return "Rule Machine changed (seen ${when}), and HAI could not update the copy: ${why ?: 'no reason given'}".toString()
+}
+return null
 }
 String migRefusalWords(Map out, Map doc) {
 List found = out?.refusals instanceof List ? out.refusals : []
@@ -2159,8 +2606,10 @@ return [ok: false, code: 'MIGRATION_HALF_DONE', op: op, restored: back?.ok == tr
 message: "The active rule was stopped, but its replacement did not start: ${second?.message ?: 'unknown error'}.${kept}".toString()]
 }
 if (toHai) {
-return [ok: true, op: op, phase: 'switched', confirmed: true, rmWasPaused: row.rmPaused == true,
-message: 'Switched over: the Rule Machine rule is paused and the HAI copy is running.' + pbNote]
+boolean started = second?.unconfirmed != true
+return [ok: true, op: op, phase: 'switched', confirmed: started, rmWasPaused: row.rmPaused == true,
+message: (started ? 'Switched over: the Rule Machine rule is paused and the HAI copy is running.'
+: 'Switched over: the Rule Machine rule is paused and the HAI copy is starting; the hub has not yet confirmed it is running. Read the row again in a moment.') + pbNote]
 }
 Map back = migConfirmPaused(plat, row.rmId, MIG_CONFIRM_TRIES, false)
 boolean running = back.paused == false
@@ -2182,6 +2631,12 @@ Map set = migCall(plat, 'setBoolean', [ruleId: row.haiId, value: v])
 return set?.ok == true ? '' :
 (" The HAI copy's private boolean could not be set to ${v} as Rule Machine had it" +
 (set?.message ? ": ${set.message}" : '') + '.').toString()
+}
+Boolean migRmPausedFrom(Object status) {
+Object rows = status instanceof Map ? ((Map) status).appState : null
+if (!(rows instanceof List)) return null
+Map row = ((List) rows).find { it instanceof Map && ((Map) it).name == 'paused' }
+return row == null ? Boolean.FALSE : (row.value == true || row.value == 'true')
 }
 Boolean migPrivateBooleanFrom(Object status) {
 Object rows = status instanceof Map ? ((Map) status).appState : null
@@ -2242,11 +2697,6 @@ return r instanceof Map ? r : [ok: false, message: "${name} gave no answer HAI c
 return [ok: false, message: e.message as String]
 }
 }
-String migrationPage(Closure download) {
-byte[] b = null
-try { b = (byte[]) download(MIGRATION_PAGE_FILE) } catch (Exception e) { b = null }
-return migrationPageChecked(b)
-}
 String migrationPageChecked(byte[] b) {
 if (b == null) {
 return migrationPageProblem("The migration page (${MIGRATION_PAGE_FILE}) is not in the hub's File Manager. Repair HAI in Hubitat Package Manager, or deploy the HAI Migration app, which puts it there.")
@@ -2264,11 +2714,13 @@ return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HAI m
 Map migState(List rmRows, Collection pausedIds, Map pairs, Map haiRules,
 Map decode = null, Collection known = null, Long nowMs = null, Map detail = null,
 Collection allowed = null, Map limits = null, Collection checkedIds = null,
-Collection stoppedIds = null, Collection disabledIds = null, Collection onlyIds = null) {
+Collection stoppedIds = null, Collection disabledIds = null, Collection onlyIds = null, Map timing = null) {
 List rows = migRows(rmRows, pausedIds, pairs, haiRules, decode, known, detail, allowed, limits, checkedIds, stoppedIds,
-disabledIds, onlyIds)
+disabledIds, onlyIds, timing)
+long tOrder = migClock()
 Map prov = migProvider(decode, nowMs)
 Map order = detail?.rules == null ? null : migOrder((List) detail.rules)
+migTime(timing, 'order', tOrder, 0)
 List notes = []
 notes << prov.note
 if (rows.isEmpty()) {
@@ -2306,7 +2758,9 @@ row.waitsOnLoop = waiting.contains(row.rmId as String)
 }
 if (((List) order.layers).size() > 1 || !((List) order.blocked).isEmpty()) notes << (order.message as String)
 }
+long tPlan = migClock()
 Map plan = onlyIds == null ? migPlan(rows, order) : null
+migTime(timing, 'plan', tPlan, 0)
 if (onlyIds != null) {
 Set only = ((Collection) onlyIds).collect { it.toString() } as Set
 rows = rows.findAll { only.contains(((Map) it).rmId as String) }
@@ -2469,6 +2923,10 @@ if (result?.haiId != null) row.haiRuleId = result.haiId as String
 if (result?.op == 'clone') { if (result.heldReason) row.heldReason = result.heldReason as String else row.remove('heldReason') }
 if (result?.op == 'clone') { if (result.rmPrint) row.rmPrint = result.rmPrint as String else row.remove('rmPrint') }
 if (result?.op == 'clone') { row.remove('testedAt'); row.remove('testedBy'); row.remove('dryRunAt'); row.remove('dryRunOk') }
+if (result?.op == 'recopy' && result.ok == true) {
+if (result.rmPrint) row.rmPrint = result.rmPrint as String
+row.remove('testedAt'); row.remove('testedBy'); row.remove('dryRunAt'); row.remove('dryRunOk')
+}
 if (result?.op == 'markTested' && result.testedAt != null) { row.testedAt = result.testedAt; row.testedBy = result.testedBy }
 if (result?.op == 'dryRun') { row.dryRunAt = now; row.dryRunOk = result.ok == true }
 if (result?.op == 'switchOver' && result.ok == true) row.rmWasPaused = result.rmWasPaused == true
@@ -4271,14 +4729,15 @@ if ((id as String) ==~ /\d+/) refs.put('dev:' + (id as String), [kind: 'device',
 }
 return renderCondition([refs: refs], node)
 }
-Map rmCoupling(Map detailRule, List allRules) {
+Map rmCoupling(Map detailRule, List allRules, Map idx = null) {
 Map out = [outbound: [], inbound: []]
 if (detailRule == null) return out
 String me = (detailRule.id as String)
 String meBare = me?.startsWith('a') ? me.substring(1) : me
 Closure nameOf = { String id ->
 String bare = id?.startsWith('a') ? id.substring(1) : id
-Map hit = (allRules ?: []).find { Object o ->
+Map hit = idx != null ? rmFirstById((Map) idx.byId, [id, 'a' + bare, bare])
+: (allRules ?: []).find { Object o ->
 String rid = ((Map) o).id as String
 return rid == id || rid == 'a' + bare || rid == bare
 }
@@ -4293,7 +4752,8 @@ Set inIds = [] as Set
 Set pbIds = [] as Set
 Set pbOnlyIds = [] as Set
 Set repairIds = [] as Set
-(allRules ?: []).each { Object ro ->
+List callers = idx != null ? (((Map) idx.callers).get(meBare) ?: []) : (allRules ?: [])
+callers.each { Object ro ->
 Map other = ro
 if ((other.id as String) == me) return
 List hits = ((List) (other.steps ?: [])).findAll { Object so ->
@@ -4312,6 +4772,31 @@ out.inboundPb = pbIds.toList().sort()
 out.inboundPbOnly = pbOnlyIds.toList().sort()
 out.inboundRestartRepair = repairIds.toList().sort()
 return out
+}
+Map rmRulesIndex(List allRules) {
+Map byId = [:]
+Map callers = [:]
+((List) (allRules ?: [])).eachWithIndex { Object ro, int i ->
+Map r = ro
+String id = r.id as String
+if (id != null && !byId.containsKey(id)) byId.put(id, [pos: i, rule: r])
+Set seen = [] as Set
+((List) (r.steps ?: [])).each { Object so ->
+((List) (((Map) so).ruleTargets ?: [])).each { Object t ->
+String k = t as String
+if (seen.add(k)) ((List) (callers[k] ?: (callers[k] = []))) << r
+}
+}
+}
+return [byId: byId, callers: callers]
+}
+Map rmFirstById(Map byId, List ids) {
+Map best = null
+ids.each { Object k ->
+Map e = k == null ? null : byId.get(k as String)
+if (e != null && (best == null || (e.pos as int) < (best.pos as int))) best = e
+}
+return best == null ? null : best.rule
 }
 boolean rmSetsPbTrue(Map step) {
 if (step == null) return false

@@ -459,6 +459,10 @@ function ago(iso) {
   return m < 60 ? m + ' minute' + (m === 1 ? '' : 's') : m < 2880 ? Math.round(m / 60) + ' hour' + (Math.round(m / 60) === 1 ? '' : 's') : Math.round(m / 1440) + ' days';
 }
 
+function repRunsOnHai(r) {
+  return !!r.haiId && !r.haiMissing && (r.live === 'hai' || r.live === 'both' || r.live == null && r.phase === 'switched');
+}
+
 var TEST_RULE_NAMES = [ /^__/, /^_HAI /, /^_AM Gate /, /^_Test /, /^Disposable /i, /^Test \d+$/i, /\(throwaway\)/i, /\(probe/i ];
 
 var TEST_RULE_NO_ACTIONS = 'this rule has no actions in Rule Machine';
@@ -586,7 +590,7 @@ function repLight(r, issues) {
     light: 'you',
     say: REP_YOU.say
   };
-  if (r.phase === 'switched') return {
+  if (repRunsOnHai(r)) return {
     light: 'ok',
     say: 'Already moved to HAI.'
   };
@@ -646,7 +650,7 @@ function repNext(r, issues, light, by) {
       var what = repWhat(refusal.text);
       return 'Edit it in Rule Machine' + (what ? ' (' + what + ')' : '') + ', then Assess again';
     }
-    if (kind('drift')) return 'Delete the copy and copy again';
+    if (kind('drift')) return 'HAI updates the copy after the next scan; Update the clone does it now';
     if (kind('watch')) return 'Check its last run; switch back if it repeats';
     if (kind('refused')) return 'Fix what held the copy, then switch over';
     var off = kind('disabled');
@@ -656,8 +660,8 @@ function repNext(r, issues, light, by) {
   }
   var off0 = kind('disabled');
   if (light === 'wait') return off0 && !r.haiId ? 'Enable ' + repNames(off0.w, 'its device') + ' before switching over, then wait for the fix' : 'Nothing to do, wait for the fix';
-  if (off0 && r.phase !== 'switched') return (r.haiId ? 'Enable ' : 'Copy now; enable ') + repNames(off0.w, 'its device') + ' before switching over';
-  if (r.phase === 'switched') return 'Nothing to do, it runs on HAI';
+  if (off0 && !repRunsOnHai(r)) return (r.haiId ? 'Enable ' : 'Copy now; enable ') + repNames(off0.w, 'its device') + ' before switching over';
+  if (repRunsOnHai(r)) return 'Nothing to do, it runs on HAI';
   var options = (r.rebuild && r.rebuild.behaviour || []).some((function(b) {
     return b.differs || b.upgrade;
   }));
@@ -759,7 +763,7 @@ function reportData(rows, showTests, ticked) {
       d.unread.push(r.rmName);
       return;
     }
-    if (l.light === 'ok' && r.phase === 'switched') d.moved++; else if (l.light === 'ok' && r.haiId) d.copied++;
+    if (l.light === 'ok' && repRunsOnHai(r)) d.moved++; else if (l.light === 'ok' && r.haiId) d.copied++;
     if (l.light === 'ok' && !r.haiId && !repIsTest(r) && r.ops && r.ops.clone && r.ops.clone.available) {
       (ticked && ticked[r.rmId] ? d.readyTicked : d.ready).push(r);
     }
@@ -923,8 +927,8 @@ var FLOW_NEXT = {
 function flowStage(r) {
   if (!r.haiId || r.haiMissing) return 'none';
   if (r.haiState === 'held') return 'held';
-  if (r.phase === 'switched') return 'switched';
-  if (r.phase === 'reverted') return 'reverted';
+  if (repRunsOnHai(r)) return 'switched';
+  if (r.phase === 'reverted' || r.phase === 'switched') return 'reverted';
   return 'copied';
 }
 
@@ -1173,8 +1177,12 @@ function hasCopy(r) {
   return !!r.haiId && !r.haiMissing;
 }
 
+function runsOnHai(r) {
+  return hasCopy(r) && (r.live === 'hai' || r.live === 'both' || r.live == null && r.phase === 'switched');
+}
+
 function isLive(r) {
-  return hasCopy(r) && (r.phase === 'switched' || r.live === 'hai' || r.live === 'both');
+  return runsOnHai(r);
 }
 
 function power(r) {
@@ -1252,10 +1260,70 @@ function stage(r) {
   return isLive(r) ? 'hai' : hasCopy(r) ? 'trial' : 'rm';
 }
 
+function driftSay(r, was) {
+  var o = (r.recopy || {}).outcome;
+  if ((o === 'failed' || o === 'edited') && r.recopyLine) return r.recopyLine + '.';
+  if (r.edited === true) return 'Changed in Rule Machine since it was ' + was + ', and the copy was changed in the editor, so HAI asks first. Update it to bring it up to date.';
+  return 'Changed in Rule Machine since it was ' + was + ': HAI is updating the copy now' + (was === 'promoted' ? ', and it keeps running.' : '.');
+}
+
 function look(r) {
   var s = stage(r);
   var ids = r.rmId;
+  if (r.unpairedHaiId && !hasCopy(r)) {
+    if (r.unpairedLive === 'both') return {
+      g: 'manual',
+      s: s,
+      kind: 'unpaired',
+      say: 'Both rules are running, so both act: HAI has a clone of this rule that is no longer paired with it. Pause the Rule Machine rule, or stop the clone in the editor.',
+      act: null
+    };
+    return {
+      g: 'manual',
+      s: s,
+      kind: 'unpaired',
+      say: 'HAI has a clone of this rule (' + (r.unpairedState === 'active' ? 'running' : 'switched off') + '), but no longer has it paired with this rule, so it cannot be switched from here. Open it in the editor.',
+      act: null
+    };
+  }
+  if (r.haiMissing && r.phase === 'switched' && (r.rmPaused === true || r.rmDisabled === true || r.rmStopped === true)) return {
+    g: 'manual',
+    s: s,
+    kind: 'nowhere',
+    say: 'This rule runs nowhere: its HAI rule was deleted and the Rule Machine rule is ' + (r.rmDisabled ? 'disabled' : r.rmStopped ? 'stopped' : 'paused') + '. Resume it in Rule Machine to have it run again.',
+    act: null
+  };
+  if (hasCopy(r) && r.live === 'neither') {
+    var rmWord = r.rmDisabled ? 'disabled' : r.rmStopped ? 'stopped' : 'paused';
+    if (r.phase === 'switched') return {
+      g: 'manual',
+      s: s,
+      kind: 'nowhere',
+      say: 'This rule runs nowhere: it was switched to HAI, but the HAI clone is stopped and the Rule Machine rule is ' + rmWord + '. Switch back to Rule Machine, or start the clone in the editor.',
+      act: canOp(r, 'switchBack') ? [ 'Back to Rule Machine', 'back', 'primary' ] : null
+    };
+    if (r.haiState !== 'held') return {
+      g: 'manual',
+      s: s,
+      kind: 'nowhere',
+      say: 'Nothing runs this rule: the Rule Machine rule is ' + rmWord + ' and its HAI clone is switched off. Resume it in Rule Machine if it should run.',
+      act: null
+    };
+  }
+  if (hasCopy(r) && r.live == null && r.rmPaused == null) return {
+    g: 'manual',
+    s: s,
+    kind: 'unchecked',
+    say: 'Not checked: the hub did not say whether the Rule Machine rule is paused. Reload the page to check again.',
+    act: null
+  };
   if (s === 'hai') {
+    if (r.live === 'both') return {
+      g: 'manual',
+      s: s,
+      say: 'Both rules are running, so both act. Switch back, or pause the Rule Machine rule.',
+      act: [ 'Back to Rule Machine', 'back', '' ]
+    };
     var w = warn(r, 'watch');
     if (w) return {
       g: 'manual',
@@ -1263,11 +1331,12 @@ function look(r) {
       say: first(w.message),
       act: [ 'Back to Rule Machine', 'back', '' ]
     };
-    if (r.live === 'both') return {
-      g: 'manual',
+    if (warn(r, 'drift')) return {
+      g: 'hai',
       s: s,
-      say: 'Both rules are running, so both act. Switch back, or pause the Rule Machine rule.',
-      act: [ 'Back to Rule Machine', 'back', '' ]
+      kind: 'drift',
+      say: driftSay(r, 'promoted'),
+      act: [ 'Update the copy', 'reclone', '' ]
     };
     return {
       g: 'hai',
@@ -1288,7 +1357,7 @@ function look(r) {
       s: s,
       kind: 'drift',
       light: 'amber',
-      say: AUTO_FAIL[r.rmId] ? 'Changed in Rule Machine since it was cloned, and HAI could not update the clone: ' + AUTO_FAIL[r.rmId] + '.' : r.edited === true ? 'Changed in Rule Machine since it was cloned, and the clone was changed in the editor, so HAI asks first. Update the clone, then promote it.' : 'Changed in Rule Machine since it was cloned: updating the clone now.',
+      say: driftSay(r, 'cloned'),
       act: [ 'Update the clone', 'reclone', 'primary' ]
     };
     var hv = warn(r, 'variables');
@@ -1486,9 +1555,13 @@ function shadowRaw(r) {
   } else if (l === 'green') say = plural(gm, 'run', 'runs') + ' where it acted, all matched' + quietRuns + (last ? ', last ' + last + ' ago' : '') + part + (s.miss ? ', ' + plural(s.miss, 'trigger', 'triggers') + ' not seen yet' : '') + '.'; else if (s.nw) say = 'Not watching: HAI could not set up any of its triggers. Press Done on the HAI Engine page to try again. Rule Machine still runs it.'; else if (!n && !s.mt) say = (s.e && s.e.at ? '' : (s.o ? 'Watching: no runs since the check was corrected' : 'Watching: no runs yet') + (since ? ' in ' + since : '') + '. ') + 'Rule Machine still runs it.'; else if (!n) say = 'No runs yet. Rule Machine still runs it.'; else say = runs + quietRuns + (s.miss ? ', ' + plural(s.miss, 'trigger', 'triggers') + ' not seen yet' : '') + part + '.';
   if (s.u && l !== 'grey') say += ' ' + (s.u === 1 ? 'One trigger' : s.u + ' triggers') + ' can\'t be checked: ' + (s.ub || 'Rule Machine gives no event for it') + '.';
   var late = s.nt && !s.mt && !(s.last && Number(s.last) >= Number(s.nt)) && Date.now() - Number(s.nt) > Number(s.ws || 6e5) + 12e4;
-  if (l !== 'grey' && (s.mt || late)) {
+  if (l !== 'grey' && !s.rest && (s.mt || late)) {
     var again = late ? s.nn : s.nt;
     say = 'Missed ' + dayAt(late ? s.nt : s.mt, true) + ' run; ' + (again ? 'watching again ' + dayAt(again) + '.' : late ? 'it watches again after HAI Engine\'s next setup (press Done on its page).' : 'not watching its time again yet.') + ' ' + say;
+  }
+  if (s.rest) {
+    if (l === 'amber' && !(s.e && s.e.at)) say = n ? runs + quietRuns + part + '.' : 'Not checked yet.';
+    say += ' Checked only when you ask, to spare the hub: Run for real and check runs one check.';
   }
   if (s.e && s.e.at) say = 'Shadow error at ' + new Date(Number(s.e.at)).toTimeString().slice(0, 5) + ': ' + String(s.e.msg || 'unknown').replace(/[.\s]+$/, '') + '. ' + say;
   return {
@@ -1837,7 +1910,7 @@ function rowHtml(r) {
     red: 'Red',
     grey: 'Grey'
   }[l.light] + ' light"></span>' : '';
-  return '<li class="row ' + l.g + (l.light ? ' l' + l.light : '') + (PICK[r.rmId] ? ' picked' : '') + '">' + tick + trackHtml(l.s) + '<div><div class="nm">' + light + esc(r.rmName) + '</div><div class="say">' + esc(cloneWords(l.say)) + '</div></div>' + '<div class="acts">' + act + more + '</div>' + (DET[r.rmId] ? '<div class="more">' + detailHtml(r, l) + '</div>' : '') + '</li>';
+  return '<li class="row ' + l.g + (l.light ? ' l' + l.light : '') + (PICK[r.rmId] ? ' picked' : '') + '">' + tick + trackHtml(l.s) + '<div><div class="nm">' + light + esc(r.rmName) + '</div><div class="say">' + esc(cloneWords(l.say)) + '</div>' + (r.recopyLine && l.kind !== 'drift' ? '<div class="say">' + esc(r.recopyLine) + '.</div>' : '') + '</div>' + '<div class="acts">' + act + more + '</div>' + (DET[r.rmId] ? '<div class="more">' + detailHtml(r, l) + '</div>' : '') + '</li>';
 }
 
 function detailHtml(r, l) {
@@ -1863,6 +1936,7 @@ function detailHtml(r, l) {
   }
   var links = [ '<a href="/installedapp/configure/' + encodeURIComponent(r.rmId) + '" target="_blank" rel="noopener">Open in Rule Machine</a>' ];
   if (hasCopy(r) && editorAt(r.haiId)) links.push('<a href="' + esc(editorAt(r.haiId)) + '" target="_blank" rel="noopener">Open the HAI clone in the editor</a>');
+  if (r.unpairedHaiId && editorAt(r.unpairedHaiId)) links.push('<a href="' + esc(editorAt(r.unpairedHaiId)) + '" target="_blank" rel="noopener">Open the clone in the editor</a>');
   if (DRAFTED[String(r.rmId)] && editorAt('rm:' + r.rmId)) links.push('<a href="' + esc(editorAt('rm:' + r.rmId)) + '" target="_blank" rel="noopener">Open the draft in the editor</a>');
   if (l.s === 'trial' && r.shadow) links.push('<button type="button" class="link" data-act="runs" data-id="' + esc(r.rmId) + '">See every run</button>');
   if (l.g === 'trial') links.push('<button type="button" class="link" data-act="test" data-id="' + esc(r.rmId) + '" title="Rule Machine runs the rule once, for real, and HAI checks it">Run for real and check</button>');
@@ -2272,7 +2346,7 @@ function runAll(op, rules) {
         }));
         askAbout.forEach((function(k) {
           var r = byId[k];
-          var ok = r && (op === 'clone' ? hasCopy(r) : op === 'deleteClone' ? !hasCopy(r) : op === 'switchOver' ? r.phase === 'switched' : r.phase !== 'switched');
+          var ok = r && (op === 'clone' ? hasCopy(r) : op === 'deleteClone' ? !hasCopy(r) : op === 'switchOver' ? hasCopy(r) && (r.live === 'hai' || r.live == null && r.phase === 'switched') : op === 'switchBack' ? r.live === 'rm' || r.live == null && r.phase !== 'switched' : !runsOnHai(r));
           if (ok) done.push(item(k)); else failed.push(item(k, 'The hub did not answer. Reload the page to see where this rule is'));
         }));
         next();
@@ -2334,67 +2408,29 @@ function runAll(op, rules) {
 
 function recloneOne(r) {
   if (WORKING) return;
+  var live = stage(r) === 'hai';
   ask({
-    title: 'Update the clone of “' + esc(r.rmName || r.rmId) + '”?',
-    yes: 'Update the clone',
-    text: 'HAI makes a fresh clone from the Rule Machine rule as it is now and removes the old one. Rule Machine keeps running the rule, so nothing in your house changes. Anything you changed in the old clone in the HAI editor is not kept.'
+    title: 'Update the copy of “' + esc(r.rmName || r.rmId) + '”?',
+    yes: 'Update the copy',
+    text: live ? 'HAI makes a fresh copy from the Rule Machine rule as it is now and keeps it running in place of the old one. The Rule Machine rule stays paused. Anything you changed in the copy in the HAI editor is not kept.' : 'HAI makes a fresh copy from the Rule Machine rule as it is now. It stays stopped, and Rule Machine keeps running the rule, so nothing in your house changes. Anything you changed in the old copy in the HAI editor is not kept.'
   }, (function() {
     recloneRun(r);
   }));
 }
 
-var AUTO_UPDATING = false;
-
-var AUTO_TRIED = {}, AUTO_FAIL = {};
+var DRIFT_RELOADED = false;
 
 function autoUpdateClones() {
-  if (WORKING || AUTO_UPDATING) return;
+  if (DRIFT_RELOADED) return;
   var due = ROWS.filter((function(r) {
-    return stage(r) === 'trial' && warn(r, 'drift') && r.edited !== true && !AUTO_TRIED[r.rmId];
+    var o = (r.recopy || {}).outcome;
+    return hasCopy(r) && warn(r, 'drift') && r.edited !== true && o !== 'failed' && o !== 'edited';
   }));
   if (!due.length) return;
-  AUTO_UPDATING = true;
-  var done = [];
-  var send = function(body, tries) {
-    return q('/migration/api/apply', body).then((function(out) {
-      if (out && out.code === 'MIGRATION_PAGE_BUSY' && tries < 20) return new Promise((function(ok) {
-        setTimeout(ok, 1500);
-      })).then((function() {
-        return send(body, tries + 1);
-      }));
-      return out;
-    }));
-  };
-  var step = function() {
-    var r = due.shift();
-    if (!r) {
-      AUTO_UPDATING = false;
-      if (done.length) note('Updated ' + plural(done.length, 'clone', 'clones') + ' to match Rule Machine: ' + done.map(esc).join(', ') + '.', false);
-      load();
-      return;
-    }
-    AUTO_TRIED[r.rmId] = true;
-    send({
-      op: 'deleteClone',
-      rmId: r.rmId
-    }, 0).then((function(out) {
-      if (!out || out.ok !== true) {
-        AUTO_FAIL[r.rmId] = 'the old clone was not removed: ' + (out && out.message || 'no reason given');
-        return step();
-      }
-      return send({
-        op: 'clone',
-        rmId: r.rmId
-      }, 0).then((function(c) {
-        if (c && c.ok === true) done.push(r.rmName || r.rmId); else AUTO_FAIL[r.rmId] = 'the old clone was removed, but the new one was not made: ' + (c && c.message || 'no reason given');
-        step();
-      }));
-    })).catch((function() {
-      AUTO_FAIL[r.rmId] = 'the hub did not answer';
-      step();
-    }));
-  };
-  step();
+  DRIFT_RELOADED = true;
+  setTimeout((function() {
+    if (!WORKING) load();
+  }), 12e3);
 }
 
 function recloneRun(r) {
@@ -2407,21 +2443,14 @@ function recloneRun(r) {
     load();
   };
   q('/migration/api/apply', {
-    op: 'deleteClone',
+    op: 'recopy',
     rmId: r.rmId
-  }).then((function(out) {
-    if (!out || out.ok !== true) return fail(out && out.message || 'HAI could not remove the old clone.');
-    return q('/migration/api/apply', {
-      op: 'clone',
-      rmId: r.rmId,
-      upgrades: upgList(r)
-    }).then((function(c) {
-      WORKING = false;
-      if (!c || c.ok !== true) return fail('The old clone was removed, but the new one was not made: ' + (c && c.message || 'no reason given') + ' Press Clone to try again.');
-      note('“' + (r.rmName || r.rmId) + '” is updated to match Rule Machine.', false);
-      render();
-      load();
-    }));
+  }).then((function(c) {
+    WORKING = false;
+    if (!c || c.ok !== true) return fail(c && c.message || 'HAI could not update the copy.');
+    note('“' + (r.rmName || r.rmId) + '” is updated to match Rule Machine.', false);
+    render();
+    load();
   })).catch((function() {
     fail('The hub did not answer. Reload the page to see where this rule is.');
   }));
@@ -2659,7 +2688,7 @@ function shadowRuns(r) {
   }).then((function(out) {
     var runs = out && out.runs || [];
     var head = '<h2>' + esc(r.rmName || r.rmId) + '</h2><p>' + esc(shadowOf(r).say) + '</p>';
-    var body = !out || out.ok === false ? '<p>' + esc(out && out.message || 'The clone did not answer.') + '</p>' : runs.length ? '<p class="say" style="color:var(--muted)">Newest first. Each run is what HAI worked out it would have done, against what Rule Machine did. Steps are kept for the last five runs and any that did not match.</p><ul class="runs">' + runs.slice().reverse().map(runHtml).join('') + '</ul>' : '<p>No runs yet. Each time Rule Machine runs this rule, HAI checks it here.</p>';
+    var body = !out || out.ok === false ? '<p>' + esc(out && out.message || 'The clone did not answer.') + '</p>' : runs.length ? '<p class="say" style="color:var(--muted)">Newest first. Each run is what HAI worked out it would have done, against what Rule Machine did. Steps are kept for the last five runs and any that did not match.</p><ul class="runs">' + runs.slice().reverse().map(runHtml).join('') + '</ul>' : '<p>No runs checked yet. Run for real and check has Rule Machine run it once while HAI checks it.</p>';
     var el = modal(head + body + '<div class="acts"><button type="button" class="btn" id="mClose">Close</button>' + (look(r).g === 'trial' ? '<button type="button" class="btn primary" id="mTest">Run for real and check</button>' : '') + '</div>');
     el.onclick = function(e) {
       if (e.target === el) close();
@@ -2689,12 +2718,8 @@ function shadowTest(r) {
       var wait = Math.max(5e3, Number(out.ms) || 0) + 4e3;
       note('Testing “' + (r.rmName || r.rmId) + '”. The result shows in about ' + Math.round(wait / 1e3) + ' seconds.');
       setTimeout((function() {
-        load();
-        setTimeout((function() {
-          var x = rowOf(r.rmId);
-          if (x) shadowRuns(x);
-        }), 3e3);
-      }), wait);
+        shadowRuns(rowOf(r.rmId) || r);
+      }), wait + 3e3);
     }), (function() {
       note('The hub did not answer.', true);
     }));
@@ -2839,10 +2864,44 @@ document.addEventListener('change', (function(e) {
   }
 }));
 
+var LAST_KEY = 'haiMigLast:' + location.pathname;
+
+var STALE = false;
+
+function lastKeep(out) {
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify({
+      at: Date.now(),
+      out: out
+    }));
+  } catch (e) {}
+}
+
+function lastRead() {
+  try {
+    var k = JSON.parse(localStorage.getItem(LAST_KEY) || 'null');
+    return k && k.out && k.out.ok === true ? k : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function updatingText(t) {
+  var u = document.getElementById('updating');
+  if (u && u.lastChild) u.lastChild.textContent = t;
+}
+
 function load() {
-  LOADING = !FIRST;
-  if (!FIRST) document.getElementById('updating').hidden = false;
-  var slow = FIRST ? setTimeout((function() {
+  var kept = FIRST ? lastRead() : null;
+  if (kept) {
+    STALE = true;
+    WORKING = true;
+    LOADING = true;
+    updatingText('Refreshing…');
+    show(kept.out, true);
+  } else LOADING = !FIRST;
+  if (!FIRST || kept) document.getElementById('updating').hidden = false;
+  var slow = FIRST && !kept ? setTimeout((function() {
     if (FIRST) document.getElementById('groups').innerHTML = '<div class="grp staying"><div class="empty"><span class="spin" style="display:inline-block" aria-hidden="true"></span><br>Still reading your rules. Large hubs can take up to a minute.</div></div>';
   }), 2e4) : null;
   q('/migration/api/state').then((function(out) {
@@ -2851,12 +2910,19 @@ function load() {
     document.getElementById('notes').innerHTML = '';
     if (!out || out.ok !== true) {
       note('<b>Your rules could not be read.</b> ' + esc(out && out.message || 'The hub did not say why.'), true);
+      if (STALE) note('The list below is the last reading this browser kept. Buttons stay off until the hub answers: reload the page to try again.', true);
       document.getElementById('updating').hidden = true;
-      if (FIRST) document.getElementById('groups').innerHTML = '<div class="grp staying"><div class="empty">Nothing to show until your rules can be read.</div></div>';
+      if (FIRST && !STALE) document.getElementById('groups').innerHTML = '<div class="grp staying"><div class="empty">Nothing to show until your rules can be read.</div></div>';
       return;
     }
     var wasFirst = FIRST;
     FIRST = false;
+    if (STALE) {
+      STALE = false;
+      WORKING = false;
+      updatingText('Updating…');
+    }
+    lastKeep(out);
     show(out);
     if (SHADOW_OPEN) {
       var sr = ROWS.filter((function(x) {
@@ -2890,10 +2956,11 @@ function load() {
     LOADING = false;
     document.getElementById('updating').hidden = true;
     note('<b>Your rules could not be read.</b> ' + esc(e.message || 'The hub did not answer.'), true);
+    if (STALE) note('The list below is the last reading this browser kept. Buttons stay off until the hub answers: reload the page to try again.', true);
   }));
 }
 
-function show(out) {
+function show(out, kept) {
   ROWS = out.rows || [];
   SOURCE = out.source || null;
   DRAFTED = {};
@@ -2902,7 +2969,7 @@ function show(out) {
   }));
   DRAFT_WHY = out.draftWhy || {};
   AUTO_APPROVE = out.autoApprove !== false;
-  setTimeout(autoUpdateClones, 0);
+  if (!kept) setTimeout(autoUpdateClones, 0);
   ENV = String(out.environment || '').toUpperCase();
   if (ENV !== 'DEV') SHOW_TESTS = false;
   if (out.plan) PLAN = out.plan;
@@ -2913,7 +2980,7 @@ function show(out) {
     available: false,
     why: 'Needs Automation Map 2.4.36 or later.'
   };
-  if (!PENDING && ASSESS.request) watch(ASSESS.request);
+  if (!PENDING && ASSESS.request && !kept) watch(ASSESS.request);
   readLine(out);
   render();
 }
@@ -3008,7 +3075,7 @@ document.getElementById('helpBtn').onclick = showHelp;
 
 document.getElementById('find').oninput = function() {
   FIND = this.value.trim().toLowerCase();
-  if (!FIRST) render();
+  if (!FIRST || STALE) render();
 };
 
 document.getElementById('notNow').onclick = function() {

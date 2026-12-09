@@ -1089,7 +1089,7 @@ return basis != null && have.containsAll(basis)
 }
 @Field static final List HAI_OWN_FILES = [
 'hai-(editor|migration|help|toolkit)(-dev)?[.]html', 'hai-editor-specs(-dev)?[.]json', 'hai-author-guide(-dev)?[.]txt', 'hai-am-(capabilities|state)(-dev)?[.]json',
-'hai-engine-[0-9]+-[a-z0-9_]+[.]json', 'hai-backup-(dev-)?[0-9]{8}[.]json', 'ham-decode(-detail)?(-dev)?[.]json',
+'hai-engine-[0-9]+-[a-z0-9_]+[.]json', 'hai-rule-[0-9]+-(cold|trace|shadow)[.]json', 'hai-backup-(dev-)?[0-9]{8}[.]json', 'ham-decode(-detail)?(-dev)?[.]json',
 ]
 String schemaFileProblem(Object name) {
 String n = name == null ? '' : name.toString()
@@ -3207,6 +3207,14 @@ long coreNow(Map w) { Closure f = corePort(w, 'now'); return f() as long }
 int coreEpoch(Map w) { Closure f = corePort(w, 'restartEpoch'); return f() as int }
 String coreZone(Map w) { Closure f = corePort(w, 'zone'); return f() as String }
 Map coreInv(Map w) { Closure f = corePort(w, 'inventory'); return f() }
+Set coreAttributes(Map w, String dev) {
+Closure f = corePort(w, 'attributes')
+return (Set) (f != null ? f(dev) : invDevice(coreInv(w), dev)?.attributes)
+}
+String coreDeviceName(Map w, String dev) {
+Closure f = corePort(w, 'deviceName')
+return (String) (f != null ? f(dev) : invDevice(coreInv(w), dev)?.name)
+}
 Map coreDevice(Map w, String dev) {
 Closure f = corePort(w, 'device')
 return f != null ? f(dev) : invDevice(coreInv(w), dev)
@@ -3614,6 +3622,7 @@ Object reqLeaf = cause.remove('requiredLeaf')
 String req = (cause.remove('required') ?: coreRequired(w, rec, null, reqSeen)) as String
 if (req != LOGIC_TRUE) {
 if (reqLeaf == null) reqLeaf = coreFailingLeaf((List) reqSeen.trace)
+if (w.reqQuiet == true && cause.kind in CORE_GATED_CAUSES) return 'requiredExpression'
 Map entry = [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]
 if (reqLeaf != null) entry.leaf = reqLeaf
 coreLog(w, 'notAdmitted', entry); return 'requiredExpression'
@@ -3663,6 +3672,8 @@ coreLog(w, 'parallelLimit', [rule: rec.id, limit: limit]); return 'parallelLimit
 coreStartRun(w, rec, cause, depth)
 return null
 }
+@Field static final List CORE_GATED_CAUSES = ['deviceAttribute', 'threshold', 'button', 'mode', 'hubVariable', 'hsmStatus', 'hsmAlert',
+'locationEvent', 'schedule', 'periodic', 'duration', 'rulePaused']
 String coreRequired(Map w, Map rec, Map adm, Map seen = null) {
 Map doc = rec.doc
 Map ev = adm?.event
@@ -3672,6 +3683,21 @@ Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> co
 if (seen != null) seen.trace = out.trace
 return out.value as String
 } finally { w.remove('hypothetical') }
+}
+Long coreTimeSinceLast(Map w, Map doc, Map node) {
+String dev = coreRefId(doc, node.ref)
+Long last = null
+if (node.attribute != null) {
+Map cur = coreRead(w, dev, node.attribute)
+if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
+else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
+} else {
+((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
+Long t = coreRead(w, dev, a)?.ts as Long
+if (t != null && (last == null || t > last)) last = t
+}
+}
+return last
 }
 Map coreFailingLeaf(List trace) {
 Map hit = (trace ?: []).find { Object o -> o instanceof Map && (((Map) o).value == LOGIC_FALSE || ((Map) o).value == LOGIC_UNKNOWN) }
@@ -3853,18 +3879,7 @@ if (mode == null) return [LOGIC_UNKNOWN, null]
 return [want.contains(mode) ? LOGIC_TRUE : LOGIC_FALSE, mode]
 }
 if (type == 'timeSince') {
-String dev = coreRefId(doc, node.ref)
-Long last = null
-if (node.attribute != null) {
-Map cur = coreRead(w, dev, node.attribute)
-if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
-else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
-} else {
-((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
-Long t = coreRead(w, dev, a)?.ts as Long
-if (t != null && (last == null || t > last)) last = t
-}
-}
+Long last = coreTimeSinceLast(w, doc, node)
 if (last == null) return [LOGIC_UNKNOWN, 'never seen']
 long elapsed = coreNow(w) - last
 boolean ok = node.op == 'below' ? elapsed < (node.seconds as long) * 1000L : elapsed >= (node.seconds as long) * 1000L
@@ -3878,13 +3893,7 @@ if (type == 'dateRange') {
 LocalDate today = coreLocal(w, coreNow(w)).toLocalDate()
 String f = coreDateBound(w, doc, node.from), t = node.to == null ? f : coreDateBound(w, doc, node.to)
 if (f == null || t == null) return [LOGIC_UNKNOWN, today.toString()]
-boolean inside
-if (f.size() == 10 && t.size() == 10) inside = !today.isBefore(LocalDate.parse(f)) && !today.isAfter(LocalDate.parse(t))
-else {
-String md = today.toString().substring(5), a = f.substring(f.size() - 5), b = t.substring(t.size() - 5)
-inside = a <= b ? (md >= a && md <= b) : (md >= a || md <= b)
-}
-return [inside ? LOGIC_TRUE : LOGIC_FALSE, today.toString()]
+return [coreDateInside(today, f, t) ? LOGIC_TRUE : LOGIC_FALSE, today.toString()]
 }
 if (type == 'timeWindow') {
 Boolean inside = coreInWindow(w, node, doc)
@@ -3893,6 +3902,11 @@ if (inside == null) return [LOGIC_UNKNOWN, when]
 return [inside ? LOGIC_TRUE : LOGIC_FALSE, when]
 }
 return [LOGIC_UNKNOWN, null]
+}
+boolean coreDateInside(LocalDate day, String f, String t) {
+if (f.size() == 10 && t.size() == 10) return !day.isBefore(LocalDate.parse(f)) && !day.isAfter(LocalDate.parse(t))
+String md = day.toString().substring(5), a = f.substring(f.size() - 5), b = t.substring(t.size() - 5)
+return a <= b ? (md >= a && md <= b) : (md >= a || md <= b)
 }
 String coreDateBound(Map w, Map doc, Object x) {
 Object v = x instanceof Map ? coreOperand(w, null, doc, x) : x
@@ -3996,7 +4010,7 @@ Map kept = new LinkedHashMap((Map) (rec.captured ?: [:]))
 ((List) a.refs).each { Object k ->
 String dev = coreRefId(doc, k)
 Map vals = [:]
-Set has = (Set) invDevice(coreInv(w), dev)?.attributes
+Set has = coreAttributes(w, dev)
 CAPTURE_ATTRIBUTES.each { String at ->
 if (has != null && !has.contains(at)) return
 Object v = coreRead(w, dev, at)?.value
@@ -5414,7 +5428,7 @@ void coreArmSchedules(Map w, Map rec) {
 if (((Map) t).kind in ['schedule', 'periodic']) coreArmNextOccurrence(w, rec, ti, coreLocal(w, coreNow(w)).toLocalDateTime())
 }
 }
-void coreArmNextOccurrence(Map w, Map rec, int ti, LocalDateTime after) {
+void coreArmNextOccurrence(Map w, Map rec, int ti, LocalDateTime after, Long floor = null) {
 Map trig = ((List) rec.doc.triggers)[ti]
 Map cron = trig.kind == 'periodic' ? timeCronParse(trig.cron) : null
 if (cron?.error) return
@@ -5439,7 +5453,7 @@ if (timeResolveOccurrence(intended.plusSeconds(mid), coreZone(w)).status == TIME
 from = intended.plusSeconds(lo).minusSeconds(1)
 continue
 }
-if (when > coreNow(w)) {
+if (when > (floor != null ? (floor as long) : coreNow(w))) {
 String oid = timeOccurrenceId("${rec.id}#${rec.epoch}#${ti}".toString(), intended, (ZonedDateTime) occ.instant)
 Map timer = [at: when, kind: 'schedule', rule: rec.id, trigger: ti, epoch: rec.epoch, occurrence: oid, status: occ.status]
 if (coreScheduleGen(rec, ti) > 0) timer.gen = coreScheduleGen(rec, ti)
@@ -5576,8 +5590,7 @@ coreSchedule(w, [at: coreNow(w), kind: 'variableChanged', variable: vid, value: 
 String coreExpandText(Map w, Map run, Map doc, String text) {
 if (text == null || !text.contains('%')) return text
 Map cause = (run?.waitEvent ?: run?.cause ?: [:])
-Map inv = coreInv(w)
-String dev = cause.device != null ? ((invDevice(inv, cause.device as String)?.name ?: cause.device) as String) : ''
+String dev = cause.device != null ? ((coreDeviceName(w, cause.device as String) ?: cause.device) as String) : ''
 ZonedDateTime at = coreLocal(w, coreNow(w))
 String date = at.toLocalDate().toString()
 String time = String.format('%02d:%02d', at.getHour(), at.getMinute())
@@ -5597,7 +5610,7 @@ try { return java.time.format.DateTimeFormatter.ofPattern(f.group(2)).format(at)
 }
 Map ref = ((Map) (doc.refs ?: [:])).values().find { it instanceof Map && ((Map) it).kind == 'variable' && ((Map) it).name == key }
 String vid = ref != null ? coreVarId(doc.id, ref.id as String) :
-(((Map) (inv.variables ?: [:])).containsKey(HUB_VARIABLE_PREFIX + key) ? HUB_VARIABLE_PREFIX + key : null)
+(((Map) (coreInv(w).variables ?: [:])).containsKey(HUB_VARIABLE_PREFIX + key) ? HUB_VARIABLE_PREFIX + key : null)
 if (vid == null) return m[0] as String
 Map cell = readVariable(vid)
 Object v = cell != null ? cell.value : ref?.initial
@@ -5649,12 +5662,11 @@ coreCommand(w, run, doc, next, "${path}.d${next.n}".toString())
 List coreRestorePlan(Map w, Map doc, Map a) {
 Map rec = w.rules.get(doc.id)
 Map captured = (rec?.captured ?: [:])
-Map inv = coreInv(w)
 List out = []
 ((List) a.refs).each { Object k ->
 String dev = coreRefId(doc, k)
 Map c = captured.get(dev)
-Map d = invDevice(inv, dev)
+Map d = c == null ? null : coreDevice(w, dev)
 if (c == null || d == null) return
 Set caps = (Set) (d.capabilities ?: [] as Set)
 boolean levelled = false
@@ -6524,7 +6536,7 @@ return names.isEmpty() ? '(no device chosen)' : names.size() == 1 ? names[0] : n
 String rDelay(Map doc, Map a) {
 Object s = a.seconds
 if (s == null && a.modeSeconds == null && a.randomSeconds == null) throw new Exception('a delay with no length')
-String len = s instanceof Map ? "the number of ${((Map) s).unit ?: 'seconds'} in ${rName(doc, ((Map) s).ref)}".toString() : s != null ? rSeconds(s) : null
+String len = s instanceof Map ? "the number of ${((Map) s).unit ?: 'seconds'} in ${rName(doc, ((Map) s).ref)}${rNowBracket(doc, a)}".toString() : s != null ? rSeconds(s) : null
 if (a.modeSeconds instanceof List) {
 String per = ((List) a.modeSeconds).collect { Object m -> "${(((Map) m).seconds as long) == 0L ? 'no time' : rSeconds(((Map) m).seconds)} in ${rName(doc, ((Map) m).ref)}" }.join(', ')
 len = len == null ? "${per}, and no time in any other mode".toString() : "${per}, and ${len} in any other mode".toString()
@@ -6626,6 +6638,9 @@ if (t.condition != null) {
 Map bare = new LinkedHashMap(t); bare.remove('condition')
 return "${renderTrigger(doc, bare)}, if ${renderCondition(doc, (Map) t.condition)}".toString()
 }
+return rTriggerWords(doc, t) + rNowBracket(doc, t)
+}
+String rTriggerWords(Map doc, Map t) {
 switch (t.kind) {
 case 'deviceAttribute':
 String who = rName(doc, t.ref)
@@ -6644,7 +6659,7 @@ String verb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', re
 .get(t.action ?: 'pushed') ?: (t.action as String)
 return "button ${t.number} on ${rName(doc, t.ref)} is ${verb}".toString()
 case 'schedule':
-String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${t.date}" : " on ${t.date}") :
+String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${rDateSaid(t.date as String, false)}" : " on ${rDateSaid(t.date as String)}") :
 (t.days ? " on ${((List) t.days).collect { RENDER_DAYS[it] ?: it }.join(', ')}" : '')
 return "it is ${rTimeSpec(t.at, t.offsetMinutes, doc)}${on}".toString()
 case 'periodic':
@@ -6660,7 +6675,7 @@ return "its end point is called"
 case 'rulePaused':
 return "${rName(doc, t.ref)} is ${t.value == false ? 'resumed' : 'paused'}".toString()
 case 'hsmStatus':
-return t.to ? "HSM's status changes to ${((List) t.to).join(' or ')}".toString() : "HSM's status changes"
+return t.to ? "HSM's status changes to ${rHsmSaid((List) t.to)}".toString() : "HSM's status changes"
 case 'hsmAlert':
 return t.alerts ? "HSM raises a ${((List) t.alerts).join(' or ')} alert".toString() : 'HSM raises any alert'
 case 'locationEvent':
@@ -6711,12 +6726,12 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 String what = c.attribute == null ? 'anything' : (c.containsKey('value') ? "${c.attribute} ${c.value}".toString() : c.attribute as String)
-return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}".toString()
+return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
-return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}".toString()
+return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
-Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : ((x as String).size() == 5 ? "${x} (every year)".toString() : x as String) }
-return c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()
+Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : rDateSaid(x as String) }
+return (c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()) + rNowBracket(doc, c)
 case 'deviceAttribute':
 List keys = []
 if (c.ref) keys << c.ref
@@ -6732,11 +6747,11 @@ Map word = c.everyday instanceof String ? EVERYDAY_WORDS.get(c.everyday) : null
 if (word != null) {
 String how = c.op == 'matches' ? "by what ${lead} reports".toString()
 : "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${c.attribute == 'illuminance' ? ' lux' : ''}".toString()
-return "it is ${word.say} (${how})${fresh}".toString()
+return "it is ${word.say} (${how})${fresh}${rNowBracket(doc, c)}".toString()
 }
-return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}".toString()
+return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}${rNowBracket(doc, c)}".toString()
 case 'variable':
-return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}".toString()
+return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${rNowBracket(doc, c)}".toString()
 case 'mode':
 List names = coreModeNames(doc, c)
 if (names.isEmpty()) {
@@ -6744,16 +6759,20 @@ boolean chose = c.refs instanceof List && !((List) c.refs).isEmpty() || c.ref !=
 return chose ? 'the mode is (a mode this rule does not declare)' : 'the mode is (no mode chosen)'
 }
 String last = names.last() as String
-return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}".toString()
+return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}${rNowBracket(doc, c)}".toString()
 case 'timeWindow':
-return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}".toString()
+Map nw = rNowWindowOf(doc, c)
+String fromAt = nw?.from != null ? " (${nw.from})" : ''
+String over = nw?.overnight ? 'window runs overnight' : null
+String toAt = nw?.to != null ? " (${nw.to}${over ? '; ' + over : ''})" : (over ? " (${over})" : '')
+return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)}${fromAt} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}${toAt}".toString()
 case 'rulePaused':
-return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}".toString()
+return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 return (c.value == 'timeout' ? 'the wait before this step gave up'
 : 'the wait before this step ended on what it was waiting for')
 case 'hsmStatus':
-return "HSM's status is ${((List) (c.value ?: [])).join(' or ')}".toString()
+return "HSM's status is ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
 List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "it was started by ${started.join(' or ')}".toString()
@@ -6778,7 +6797,10 @@ int before = out.size()
 switch (a.type) {
 case 'command':
 String tmpl = a.command == null ? '(no command chosen) on %s' : (RENDER_COMMANDS[a.command as String] ?: "run ${a.command} on %s")
-List args = ((List) (a.args ?: [])).collect { it instanceof Map && ((Map) it).ref ? "the value of ${rName(doc, ((Map) it).ref)}".toString() : it }
+List rawArgs = (a.args ?: [])
+List args = rawArgs.collect { it instanceof Map && ((Map) it).ref ? "the value of ${rName(doc, ((Map) it).ref)}".toString() : it }
+boolean firstVar = !rawArgs.isEmpty() && rawArgs[0] instanceof Map && ((Map) rawArgs[0]).ref != null
+if (firstVar) tmpl = tmpl.replace('%s%%', '%s (as %%)').replace('%sK', '%s (in K)')
 String who = a.refs instanceof List ? rDevices(doc, (a.ref != null ? [a.ref] : []) + a.refs) : rName(doc, a.ref)
 String line
 int wanted = (tmpl =~ /%s/).count
@@ -6790,7 +6812,7 @@ line = "${verb} button ${args ? args[0] : '?'} on ${who}".toString()
 else if (a.command == 'playSound') line = String.format(tmpl, args ? args[0] : '?', who)
 else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(args))
 else line = String.format(tmpl, ([who] + (wanted > 1 ? [args ? args[0] : '?'] : [])) as Object[])
-if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += " at ${args[1]}%"
+if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += rawArgs[1] instanceof Map ? " at ${args[1]} (as %)" : " at ${args[1]}%"
 if (a.command == 'flash' && args) line += ", every ${args[0]} ms"
 if (a.command == 'speak' && args.size() > 1 && args[1] != null && args[1] != '') line += " at volume ${args[1]}"
 if (a.command == 'speak' && args.size() > 2 && args[2] != null && args[2] != '') line += " in the voice ${args[2]}"
@@ -6799,10 +6821,10 @@ a.command == 'setColorTemperature' ? (args.size() > 2 ? args[2] : null) : null
 if (fade != null) line += " over ${rSeconds(fade)}"
 if (a.onlyIfOn == true) line += ', only those that are on'
 if (a.refs instanceof List && ((a.meterMs ?: 0) as int) > 0) line += ", one at a time, ${a.meterMs} ms apart"
-out << (n + line.capitalize())
+out << (n + line.capitalize() + rNowBracket(doc, a))
 break
 case 'setVariable':
-out << "${n}Set ${rName(doc, a.ref)} to ${a.op == null ? a.value : rSetVarOp(doc, a)}".toString()
+out << "${n}Set ${rName(doc, a.ref)} to ${a.op == null ? a.value : rSetVarOp(doc, a)}${rNowBracket(doc, a)}".toString()
 break
 case 'wait':
 if (a.waitKind == 'delay') {
@@ -6864,10 +6886,10 @@ out << "${n}Put ${rDevices(doc, a.refs)} back as last remembered".toString()
 break
 case 'customCommand':
 List cargs = (a.args ?: [])
-out << "${n}Send the command ${a.command ?: '(none chosen)'} to ${rName(doc, a.ref)}${cargs ? ' with ' + cargs.collect { it instanceof String ? '"' + it + '"' : it }.join(', ') : ''}".toString()
+out << "${n}Send the command ${a.command ?: '(none chosen)'} to ${rName(doc, a.ref)}${cargs ? ' with ' + cargs.collect { it instanceof String ? '"' + it + '"' : it }.join(', ') : ''}${rNowBracket(doc, a)}".toString()
 break
 case 'log':
-out << "${n}Write to the hub's log${a.level == 'warn' ? ' as a warning' : ''}: \"${a.text ?: '(no text yet)'}\"".toString()
+out << "${n}Write to the hub's log${a.level == 'warn' ? ' as a warning' : ''}: \"${a.text ?: '(no text yet)'}\"${rNowBracket(doc, a)}".toString()
 break
 case 'deviceEnabled':
 List dnames = ((List) (a.refs ?: [])).collect { rName(doc, it) }
@@ -6887,7 +6909,7 @@ Map mref = ((Map) (doc.refs ?: [:])).get(a.ref)
 out << "${n}Change the hub's mode to ${mref ? mref.name : (a.value ?: '(no mode chosen)')}".toString()
 break
 case 'setRuleBoolean':
-out << "${n}Set the Private Boolean of ${rRules(doc, a.rules)} to ${a.value}".toString()
+out << "${n}Set the Private Boolean of ${rRules(doc, a.rules)} to ${a.value}${rNowBracket(doc, a)}".toString()
 break
 case 'http':
 String keep = a.result ? ", keeping ${a.field ? a.field + ' from ' : ''}the answer in ${rName(doc, a.result)}; if it fails or none comes within ${rSeconds(a.timeoutSeconds ?: NET_DEFAULT_TIMEOUT_SECONDS)}, the step fails" : ''
@@ -7000,6 +7022,527 @@ out << 'A cancelled run stops where it stands: no further steps run, and anythin
 if (doc.pauseMode == 'hold') out << 'If it is paused, runs already going wait where they are until it is resumed.'
 List logs = [logEvents: 'events', logTriggers: 'triggers', logActions: 'actions'].findAll { k, v -> doc[k] == true }.collect { it.value }
 if (logs) out << "It logs its ${logs.join(', ')} to the hub's Logs page.".toString()
+return out
+}
+@Field static final String RENDER_NOW = '_now'
+Map renderNowContext(Map inv, Map opts) {
+if (!(opts?.now instanceof Number)) return null
+return [inv: inv ?: [:], now: opts.now as long, zone: (opts.zone ?: 'UTC') as String, sun: opts.sun instanceof Map ? opts.sun : [:]]
+}
+Map renderWithNow(Map doc, Map inv, Map opts) {
+Map ctx = renderNowContext(inv, opts)
+if (doc == null || ctx == null) return doc
+ctx.note = { Map d, Map n -> renderNowNote(d, n) }
+ctx.window = { Map d, Map n -> rNowWindow(d, n) }
+Map d = new LinkedHashMap(doc)
+d.put(RENDER_NOW, ctx)
+return d
+}
+List renderRuleNow(Map doc, Map inv, Map opts) { return renderRule(renderWithNow(doc, inv, opts)) }
+Map rNowCtx(Map doc) { Object c = doc?.get(RENDER_NOW); return c instanceof Map ? c : null }
+def rNowAt(Map ctx) { return Instant.ofEpochMilli(ctx.now as long).atZone(ZoneId.of(ctx.zone as String)) }
+String rNowSay(Object v) {
+if (v instanceof BigDecimal) return ((BigDecimal) v).stripTrailingZeros().toPlainString()
+if (v instanceof Double || v instanceof Float) return new BigDecimal(v.toString()).stripTrailingZeros().toPlainString()
+String s = v == null ? '' : v.toString()
+return s.length() > 40 ? s.take(39) + '…' : s
+}
+List rNowVar(Map doc, Object key) {
+Map ctx = rNowCtx(doc)
+if (ctx == null) return null
+Map ref = ((Map) (doc.refs ?: [:])).get(key)
+if (ref == null || ref.kind != 'variable' || ref.id == null) return null
+Map inv = ctx.inv
+String id = ref.id as String
+Map hv = ((Map) (inv.variables ?: [:])).get(id)
+if (hv != null) return hv.value == null ? null : [hv.value]
+if (ref.scope != 'rule') return null
+return rNowOwn(doc, id, id == PRIVATE_BOOLEAN_ID ? true : ref.initial)
+}
+List rNowOwn(Map doc, String id, Object unset) {
+Map ctx = rNowCtx(doc)
+Object o = ctx == null ? null : ((Map) ctx.inv).ruleVariables
+if (!(o instanceof Map) || ((Map) o).ruleId != doc.id || !(((Map) o).values instanceof Map)) return null
+Map vals = ((Map) o).values
+Object v = vals.containsKey(id) ? vals.get(id) : unset
+return v == null ? null : [v]
+}
+List rNowDevice(Map doc, Object key, Object attribute) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || attribute == null) return null
+Map ref = ((Map) (doc.refs ?: [:])).get(key)
+if (ref == null || ref.kind != 'device' || ref.id == null) return null
+Map dev = ((Map) (((Map) ctx.inv).devices ?: [:])).get(ref.id as String)
+if (dev == null || dev.valuesRead == false) return null
+Object st = ((Map) (dev.currentStates ?: [:])).get(attribute as String)
+Object v = st instanceof Map ? ((Map) st).value : null
+return v == null ? null : [v]
+}
+String rNowMode(Map doc) {
+Map ctx = rNowCtx(doc)
+Object m = ctx == null ? null : ((Map) ctx.inv).currentMode
+return m == null ? null : m.toString()
+}
+def rNowTime(Map doc, LocalDate date, Object spec, Object offset) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || spec == null) return null
+String s
+if (spec instanceof Map) {
+List v = rNowVar(doc, ((Map) spec).ref)
+if (v == null) return null
+java.util.regex.Matcher m = v[0].toString() =~ /^(?:\d{4}-\d{2}-\d{2}T)?(\d{2}:\d{2}(?::\d{2})?)/
+s = m.find() ? m.group(1) : (v[0].toString() in ['sunrise', 'sunset'] ? v[0].toString() : null)
+if (s == null) return null
+} else {
+s = spec as String
+}
+long off = 0L
+if (offset instanceof Map) {
+List v = rNowVar(doc, ((Map) offset).ref)
+if (v == null) return null
+try { off = new BigDecimal(v[0].toString()).longValue() } catch (Exception e) { return null }
+} else if (offset != null) {
+off = offset as long
+}
+LocalTime base
+if (s == 'sunrise' || s == 'sunset') {
+Object day = ((Map) ctx.sun).get(date.toString())
+Object at = day instanceof Map ? ((Map) day).get(s) : null
+if (at == null) return null
+try { base = LocalTime.parse(at as String) } catch (Exception e) { return null }
+} else {
+try { base = LocalTime.parse(s) } catch (Exception e) { return null }
+}
+return base.plusMinutes(off)
+}
+boolean rNowTimeOpen(Object spec, Object offset) {
+return spec == 'sunrise' || spec == 'sunset' || spec instanceof Map || offset instanceof Map
+}
+String rNowClock(LocalTime t) { return t.getSecond() == 0 ? String.format('%02d:%02d', t.getHour(), t.getMinute()) : t.toString() }
+Map rNowWindow(Map doc, Map c) {
+Map ctx = rNowCtx(doc)
+if (ctx == null) return null
+boolean fOpen = rNowTimeOpen(c.from, c.fromOffsetMinutes), tOpen = rNowTimeOpen(c.to, c.toOffsetMinutes)
+if (!fOpen && !tOpen) return null
+LocalDate today = rNowAt(ctx).toLocalDate()
+LocalTime f = rNowTime(doc, today, c.from, c.fromOffsetMinutes)
+LocalTime t = rNowTime(doc, today, c.to, c.toOffsetMinutes)
+if (f == null || t == null) return null
+boolean overnight = t.isBefore(f)
+LocalTime shownTo = t
+if (overnight && (c.to == 'sunrise' || c.to == 'sunset')) shownTo = rNowTime(doc, today.plusDays(1), c.to, c.toOffsetMinutes)
+return [from: fOpen ? rNowClock(f) : null, to: tOpen && shownTo != null ? rNowClock(shownTo) : null, overnight: overnight]
+}
+String rNowDates(Map doc, Map c) {
+Map ctx = rNowCtx(doc)
+if (ctx == null) return null
+Closure bound = { Object x ->
+if (x instanceof Map) { List v = rNowVar(doc, ((Map) x).ref); return v == null ? null : v[0].toString() }
+return x as String
+}
+String f = bound(c.from), t = c.to == null ? null : bound(c.to)
+boolean byVar = c.from instanceof Map || c.to instanceof Map
+if (f == null || (c.to != null && t == null)) return null
+boolean fFull = f ==~ /\d{4}-\d{2}-\d{2}.*/, tFull = t == null || t ==~ /\d{4}-\d{2}-\d{2}.*/
+if (fFull && tFull) {
+if (!byVar) return null
+return t == null ? f.take(10) : "${f.take(10)} to ${t.take(10)}".toString()
+}
+String a = f.size() >= 5 ? f.substring(f.size() - 5) : null
+String b = t == null ? a : (t.size() >= 5 ? t.substring(t.size() - 5) : null)
+if (!(a ==~ /\d{2}-\d{2}/) || !(b ==~ /\d{2}-\d{2}/)) return null
+LocalDate today = rNowAt(ctx).toLocalDate()
+String md = today.toString().substring(5)
+int y = today.getYear()
+boolean wraps = a > b
+int fy, ty
+if (!wraps) { fy = md <= b ? y : y + 1; ty = fy }
+else if (md <= b) { fy = y - 1; ty = y }
+else { fy = y; ty = y + 1 }
+Closure on = { int yr, String m ->
+try { return LocalDate.parse("${yr}-${m}".toString()).toString() } catch (Exception e) { return LocalDate.parse("${yr}-${m.substring(0, 3)}28".toString()).toString() }
+}
+if (t == null) return on(fy, a)
+return "${on(fy, a)} to ${on(ty, b)}${wraps ? '; runs over the new year' : ''}".toString()
+}
+List rNowReadings(Map doc, Map c, List keys) {
+List out = []
+boolean many = keys.size() > 1 || (c.value instanceof Map && ((Map) c.value).ref != null)
+keys.each { Object k ->
+List v = c.type == 'variable' ? rNowVar(doc, k) : rNowDevice(doc, k, c.attribute)
+if (v != null) out << (many ? "${rName(doc, k)} ${rNowSay(v[0])}".toString() : rNowSay(v[0]))
+}
+if (c.value instanceof Map && ((Map) c.value).ref != null) {
+Map m = c.value
+List v = m.attribute ? rNowDevice(doc, m.ref, m.attribute) : rNowVar(doc, m.ref)
+if (v != null) out << "${rName(doc, m.ref)} ${rNowSay(v[0])}".toString()
+}
+return out
+}
+String rNowWhen(Map ctx, LocalDateTime at) {
+LocalDate today = rNowAt(ctx).toLocalDate()
+String clock = rNowClock(at.toLocalTime())
+if (at.toLocalDate() == today) return clock
+if (at.toLocalDate() == today.plusDays(1)) return "tomorrow ${clock}".toString()
+return "${at.toLocalDate()} ${clock}".toString()
+}
+String rNowNextSchedule(Map doc, Map t) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || t.at == null) return null
+LocalDateTime nowAt = rNowAt(ctx).toLocalDateTime()
+LocalDate today = nowAt.toLocalDate()
+List dates = []
+if (t.date) {
+String d = t.date as String
+if (d.size() == 5) {
+try {
+LocalDate x = LocalDate.parse("${today.getYear()}-${d}".toString())
+dates << x
+dates << LocalDate.parse("${today.getYear() + 1}-${d}".toString())
+} catch (Exception e) { return null }
+} else {
+try { dates << LocalDate.parse(d.take(10)) } catch (Exception e) { return null }
+}
+} else {
+List days = t.days instanceof List ? t.days : null
+List keys = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+for (int i = 0; i < 8; i++) {
+LocalDate d = today.plusDays(i)
+if (days == null || days.isEmpty() || days.contains(keys[d.getDayOfWeek().getValue() - 1])) dates << d
+}
+}
+for (Object o : dates) {
+LocalDate d = (LocalDate) o
+if (d.isBefore(today)) continue
+LocalTime at = rNowTime(doc, d, t.at, t.offsetMinutes)
+if (at == null) return null
+LocalDateTime when = LocalDateTime.of(d, at)
+if (when.isAfter(nowAt)) return rNowWhen(ctx, when)
+}
+return null
+}
+Map rNowScheduleBound(Map doc, Map t) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || t.at == null) return null
+String at = null
+if (rNowTimeOpen(t.at, t.offsetMinutes)) {
+LocalTime x = rNowTime(doc, rNowAt(ctx).toLocalDate(), t.at, t.offsetMinutes)
+if (x != null) at = rNowClock(x)
+}
+String n = rNowNextSchedule(doc, t)
+String next = n != null && !(n ==~ /\d{2}:\d{2}(:\d{2})?/) ? n : null
+return at == null && next == null ? null : [at: at, next: next]
+}
+String renderNowNote(Map doc, Map node) {
+if (rNowCtx(doc) == null || node == null) return null
+if (node.kind instanceof String && !(node.type instanceof String)) {
+switch (node.kind) {
+case 'deviceAttribute':
+case 'threshold':
+List v = rNowDevice(doc, node.ref, node.attribute)
+return v == null ? null : "now: ${rNowSay(v[0])}".toString()
+case 'hubVariable':
+List hv = rNowVar(doc, node.ref)
+return hv == null ? null : "now: ${rNowSay(hv[0])}".toString()
+case 'mode':
+String m = rNowMode(doc)
+return m == null ? null : "now: ${m}".toString()
+case 'periodic':
+Map c = timeCronParse(node.cron)
+if (c.error) return null
+LocalDateTime next = null
+try { next = timeCronNext(c, rNowAt(rNowCtx(doc)).toLocalDateTime()) } catch (Exception e) { next = null }
+return next == null ? null : "next: ${rNowWhen(rNowCtx(doc), next)}".toString()
+case 'schedule':
+Map sb = rNowScheduleBound(doc, node)
+if (sb == null) return null
+List said = []
+if (sb.at != null) said << sb.at
+if (sb.next != null) said << "next ${sb.next}".toString()
+return said ? said.join('; ') : null
+case 'hsmStatus':
+String hs = rNowHsm(doc)
+return hs == null ? null : "now: ${hs}".toString()
+case 'rulePaused':
+String rp = rNowRuleState(doc, node.ref)
+return rp == null ? null : "now: ${rp}".toString()
+}
+return null
+}
+switch (node.type) {
+case 'timeWindow':
+Map w = rNowWindow(doc, node)
+if (w == null) return null
+String over = w.overnight ? '; window runs overnight' : ''
+if (w.from != null && w.to != null) return "${w.from} to ${w.to}${over}".toString()
+if (w.from != null) return "from ${w.from}${over}".toString()
+return w.to != null ? "to ${w.to}${over}".toString() : (w.overnight ? 'window runs overnight' : null)
+case 'dateRange':
+return rNowDates(doc, node)
+case 'deviceAttribute':
+List keys = []
+if (node.ref) keys << node.ref
+if (node.refs instanceof List) keys.addAll((List) node.refs)
+if (node.attribute in ['pushed', 'held', 'doubleTapped', 'released']) return null
+List r = rNowReadings(doc, node, keys)
+return r ? "now: ${r.join(', ')}".toString() : null
+case 'variable':
+List r = rNowReadings(doc, node, node.ref == null ? [] : [node.ref])
+return r ? "now: ${r.join(', ')}".toString() : rNowNotOnHub(doc, node.ref)
+case 'mode':
+String m = rNowMode(doc)
+return m == null ? null : "now: ${m}".toString()
+case 'setVariable':
+List sv = rNowVar(doc, node.ref)
+return sv == null ? rNowNotOnHub(doc, node.ref) : "now: ${rNowSay(sv[0])}".toString()
+case 'setRuleBoolean':
+Map refs = (doc.refs ?: [:])
+boolean self = ((List) (node.rules instanceof List ? node.rules : [])).any { ((Map) refs.get(it))?.kind == 'self' }
+if (!self) return null
+List pb = rNowOwn(doc, PRIVATE_BOOLEAN_ID, true)
+if (pb != null) return "now: ${rNowSay(pb[0])}".toString()
+Object own = ((Map) rNowCtx(doc).inv).ruleVariables
+return own instanceof Map && ((Map) own).notOnHub == true && ((Map) own).ruleId == doc.id ? 'not on the hub yet' : null
+case 'wait':
+case 'later':
+Object s = node.seconds
+if (!(s instanceof Map)) return null
+List dv = rNowVar(doc, ((Map) s).ref)
+return dv == null ? rNowNotOnHub(doc, ((Map) s).ref) : "now: ${rNowSay(dv[0])}".toString()
+case 'hsmStatus':
+String hs = rNowHsm(doc)
+return hs == null ? null : "now: ${hs}".toString()
+case 'rulePaused':
+String rp = rNowRuleState(doc, node.ref)
+return rp == null ? null : "now: ${rp}".toString()
+case 'timeSince':
+String ago = rNowSince(doc, node)
+return ago == null ? null : "now: ${ago}".toString()
+case 'dayOfWeek':
+String today = CORE_DAY_NAMES[rNowAt(rNowCtx(doc)).getDayOfWeek().getValue() - 1]
+return "now: ${RENDER_DAYS[today] ?: today}".toString()
+case 'command':
+case 'customCommand':
+case 'log':
+return rNowStepArgs(doc, node)
+}
+return null
+}
+String rNowNotOnHub(Map doc, Object key) {
+Map ctx = rNowCtx(doc)
+Object o = ctx == null ? null : ((Map) ctx.inv).ruleVariables
+if (!(o instanceof Map) || ((Map) o).notOnHub != true || ((Map) o).ruleId != doc.id) return null
+Map ref = key == null ? null : ((Map) (doc.refs ?: [:])).get(key)
+return ref?.kind == 'variable' && ref.scope == 'rule' ? 'not on the hub yet' : null
+}
+@Field static final Map RENDER_HSM_WORDS = [armedAway: 'Armed away', armingAway: 'Arming away', armedHome: 'Armed home',
+armingHome: 'Arming home', armedNight: 'Armed night', armingNight: 'Arming night', disarmed: 'Disarmed', allDisarmed: 'All disarmed']
+@Field static final List RENDER_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+'October', 'November', 'December']
+String rDateSaid(String d, boolean yearly = true) {
+java.util.regex.Matcher m = (d ?: '') =~ /^(?:(\d{4})-)?(\d{2})-(\d{2})$/
+if (!m.matches()) return d
+int mo = m.group(2) as int
+if (mo < 1 || mo > 12) return d
+String said = "${m.group(3) as int} ${RENDER_MONTHS[mo - 1]}".toString()
+return m.group(1) != null ? "${said} ${m.group(1)}".toString() : (yearly ? "${said} (every year)".toString() : said)
+}
+String rHsmSaid(List values) {
+return values.collect { Object v ->
+String w = (RENDER_HSM_WORDS[v?.toString()] ?: v?.toString()) as String
+w ? w.substring(0, 1).toLowerCase() + w.substring(1) : w
+}.join(' or ')
+}
+String rNowHsm(Map doc) {
+Map ctx = rNowCtx(doc)
+Object h = ctx == null ? null : ((Map) ctx.inv).hsmStatus
+return h == null ? null : (RENDER_HSM_WORDS[h.toString()] ?: h.toString())
+}
+String rNowRuleState(Map doc, Object key) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || key == null) return null
+Map ref = ((Map) (doc.refs ?: [:])).get(key)
+String id = ref?.kind == 'self' ? doc.id as String : ref?.kind == 'rule' ? ref.id as String : null
+Object st = id == null ? null : ((Map) (((Map) ctx.inv).rulesPaused ?: [:])).get(id)
+return st == null ? null : st.toString()
+}
+String rNowSince(Map doc, Map node) {
+Map ctx = rNowCtx(doc)
+Map ref = ctx == null ? null : ((Map) (doc.refs ?: [:])).get(node.ref)
+if (ref == null || ref.kind != 'device' || ref.id == null) return null
+Map dev = ((Map) (((Map) ctx.inv).devices ?: [:])).get(ref.id as String)
+if (dev == null || dev.valuesRead == false) return null
+Map states = (dev.currentStates ?: [:])
+Long last = null
+if (node.attribute != null) {
+Object st = states.get(node.attribute as String)
+if (!(st instanceof Map)) return null
+if (node.containsKey('value') && ((Map) st).value?.toString() != node.value?.toString()) return null
+last = ((Map) st).ts as Long
+} else {
+states.values().each { Object st -> Long t = st instanceof Map ? ((Map) st).ts as Long : null; if (t != null && (last == null || t > last)) last = t }
+}
+if (last == null) return null
+long sec = Math.max(0L, ((ctx.now as long) - last) / 1000L as long)
+if (sec < 60L) return "${sec} s".toString()
+long min = (long) (sec / 60L)
+if (min < 60L) return "${min} min".toString()
+long hr = (long) (min / 60L)
+if (hr < 24L) return min % 60L ? "${hr} h ${min % 60L} min".toString() : "${hr} h".toString()
+long days = (long) (hr / 24L)
+return days == 1L ? '1 day' : "${days} days".toString()
+}
+String rNowStepArgs(Map doc, Map node) {
+Map refs = (doc.refs ?: [:])
+List said = []
+boolean many = node.args instanceof List && ((List) node.args).count { it instanceof Map && ((Map) it).ref != null } > 1
+List texts = []
+if (node.args instanceof List) {
+((List) node.args).each { Object a ->
+if (a instanceof Map && ((Map) a).ref != null) {
+List v = rNowVar(doc, ((Map) a).ref)
+String miss = v == null ? rNowNotOnHub(doc, ((Map) a).ref) : null
+if (miss != null) { said << miss; return }
+if (v != null) said << (many ? "${rName(doc, ((Map) a).ref)} ${rNowSay(v[0])}".toString() : rNowSay(v[0]))
+} else if (a instanceof String && ((String) a).contains('%')) texts << a
+}
+}
+if (node.type == 'log' && node.text instanceof String && ((String) node.text).contains('%')) texts << node.text
+boolean notYet = false
+texts.each { Object tx ->
+boolean hit = false
+String out = ((String) tx).replaceAll(/%([^%\s][^%]{0,63})%/) { List m ->
+String key = m[1] as String
+Map ref = refs.values().find { it instanceof Map && ((Map) it).kind == 'variable' && ((Map) it).name == key }
+List v = null
+if (ref != null) {
+Object k = refs.find { kk, vv -> vv.is(ref) }?.key
+v = rNowVar(doc, k)
+if (v == null && rNowNotOnHub(doc, k) != null) notYet = true
+} else {
+Map hv = ((Map) (((Map) rNowCtx(doc).inv).variables ?: [:])).get(HUB_VARIABLE_PREFIX + key)
+if (hv != null && hv.value != null) v = [hv.value]
+}
+if (v == null) return m[0] as String
+hit = true
+return v[0].toString()
+}
+if (hit) said << "\"${out.length() > 80 ? out.take(79) + '…' : out}\"".toString()
+}
+if (notYet && !said.contains('not on the hub yet')) said << 'not on the hub yet'
+if (said.isEmpty()) return null
+return said == ['not on the hub yet'] ? 'not on the hub yet' : "now: ${said.join(', ')}".toString()
+}
+String rNowBracket(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).note : null
+if (!(f instanceof Closure)) return ''
+String n = null
+try { n = (String) ((Closure) f).call(doc, node) } catch (Exception e) { n = null }
+return n == null ? '' : " (${n})".toString()
+}
+Map rNowWindowOf(Map doc, Map node) {
+Object ctx = doc?.get(RENDER_NOW)
+Object f = ctx instanceof Map ? ((Map) ctx).window : null
+if (!(f instanceof Closure)) return null
+try { return ((Closure) f).call(doc, node) } catch (Exception e) { return null }
+}
+Map renderNowValues(Map doc, Map inv, Map opts) {
+Map d = renderWithNow(doc, inv, opts)
+Map out = [notes: [:], bounds: [:]]
+if (rNowCtx(d) == null) return out
+rNowWalk(d, d, '', out, 0)
+return out
+}
+void rNowWalk(Map doc, Object node, String path, Map out, int depth) {
+if (depth > 40 || ((Map) out.notes).size() >= 500) return
+if (node instanceof List) {
+((List) node).eachWithIndex { Object n, int i -> rNowWalk(doc, n, path ? "${path}.${i}".toString() : "${i}".toString(), out, depth + 1) }
+return
+}
+if (!(node instanceof Map)) return
+Map m = node
+if (path) {
+String n = null
+try { n = renderNowNote(doc, m) } catch (Exception e) { n = null }
+if (n != null) ((Map) out.notes).put(path, n)
+Map b = null
+try {
+if (m.type == 'timeWindow' && !(m.kind instanceof String)) b = rNowWindow(doc, m)
+else if (m.kind == 'schedule' && !(m.type instanceof String)) b = rNowScheduleBound(doc, m)
+} catch (Exception e) { b = null }
+if (b != null) ((Map) out.bounds).put(path, b)
+}
+m.each { Object k, Object v ->
+if (!path && (k == 'refs' || k == RENDER_NOW)) return
+if (v instanceof Map || v instanceof List) rNowWalk(doc, v, path ? "${path}.${k}".toString() : (k as String), out, depth + 1)
+}
+}
+Integer rSunMinutes(LocalDate date, double lat, double lon, ZoneId zone, boolean rise) {
+double g = 2 * Math.PI / 365.0d * (date.getDayOfYear() - 1 + 0.5d)
+double eq = 229.18d * (0.000075d + 0.001868d * Math.cos(g) - 0.032077d * Math.sin(g) - 0.014615d * Math.cos(2 * g) - 0.040849d * Math.sin(2 * g))
+double decl = 0.006918d - 0.399912d * Math.cos(g) + 0.070257d * Math.sin(g) - 0.006758d * Math.cos(2 * g) + 0.000907d * Math.sin(2 * g) -
+0.002697d * Math.cos(3 * g) + 0.00148d * Math.sin(3 * g)
+double la = Math.toRadians(lat)
+double cosH = Math.cos(Math.toRadians(90.833d)) / (Math.cos(la) * Math.cos(decl)) - Math.tan(la) * Math.tan(decl)
+if (cosH < -1d || cosH > 1d) return null
+double ha = Math.toDegrees(Math.acos(cosH))
+double utc = 720d - 4d * (lon + (rise ? ha : -ha)) - eq
+long noonUtc = ZonedDateTime.of(date, LocalTime.NOON, ZoneId.of('UTC')).toEpochSecond()
+int offset = ((noonUtc - ZonedDateTime.of(date, LocalTime.NOON, zone).toEpochSecond()) / 60L) as int
+return (((int) Math.round(utc) + offset) % 1440 + 1440) % 1440
+}
+List renderSunYearRange(Object lat, Object lon, String zone, int year, String event, long offsetMinutes = 0L) {
+if (!(lat instanceof Number) || !(lon instanceof Number) || zone == null) return null
+ZoneId z
+try { z = ZoneId.of(zone) } catch (Exception e) { return null }
+Integer lo = null, hi = null
+LocalDate d = LocalDate.of(year, 1, 1)
+while (d.getYear() == year) {
+Integer m = rSunMinutes(d, lat as double, lon as double, z, event == 'sunrise')
+if (m == null) return null
+int v = (m + (int) offsetMinutes) % 1440
+if (v < 0) v += 1440
+if (lo == null || v < lo) lo = v
+if (hi == null || v > hi) hi = v
+d = d.plusDays(1)
+}
+return [lo, hi]
+}
+List renderSeasonalAdvisories(Map doc, Object lat, Object lon, String zone, int year) {
+List out = []
+if (doc == null || !(lat instanceof Number) || !(lon instanceof Number) || zone == null) return out
+Map ranges = [:]
+Closure walk
+walk = { Object node, String path, int depth ->
+if (depth > 40 || out.size() >= 20) return
+if (node instanceof List) { ((List) node).eachWithIndex { Object n, int i -> walk(n, path ? "${path}.${i}".toString() : "${i}".toString(), depth + 1) }; return }
+if (!(node instanceof Map)) return
+Map c = node
+if (c.type == 'timeWindow') {
+boolean fSun = c.from in ['sunrise', 'sunset'], tSun = c.to in ['sunrise', 'sunset']
+boolean fClock = c.from instanceof String && c.from ==~ /\d{2}:\d{2}(:\d{2})?/, tClock = c.to instanceof String && c.to ==~ /\d{2}:\d{2}(:\d{2})?/
+boolean fOffOk = !(c.fromOffsetMinutes instanceof Map), tOffOk = !(c.toOffsetMinutes instanceof Map)
+if (((fSun && tClock) || (fClock && tSun)) && fOffOk && tOffOk) {
+String event = (fSun ? c.from : c.to) as String
+long off = ((fSun ? c.fromOffsetMinutes : c.toOffsetMinutes) ?: 0) as long
+String clock = (fSun ? c.to : c.from) as String
+String key = "${event}:${off}".toString()
+if (!ranges.containsKey(key)) ranges.put(key, renderSunYearRange(lat, lon, zone, year, event, off))
+List r = ranges.get(key)
+LocalTime fixed = LocalTime.parse(clock)
+int fm = fixed.getHour() * 60 + fixed.getMinute()
+if (r != null && fm >= (r[0] as int) && fm <= (r[1] as int)) {
+String sunSaid = rTimeSpec(event, off == 0L ? null : off, doc)
+Closure hm = { int x -> String.format('%02d:%02d', x.intdiv(60), x % 60) }
+out << [code: 'TIME_WINDOW_INVERTS_SEASONALLY', severity: SEV_WARN, advisory: true, path: path, audience: 'person',
+message: "This window inverts seasonally. At this hub ${sunSaid} falls between ${hm(r[0] as int)} and ${hm(r[1] as int)} over the year, and ${clock} is inside that range: on the days ${sunSaid} comes ${fSun ? 'after' : 'before'} ${clock}, the window's end is before its start, so it runs overnight, most of the day. To keep it the same all year, use two sun times or two clock times.".toString()]
+}
+}
+}
+c.each { Object k, Object v -> if (!(path == '' && k == 'refs') && (v instanceof Map || v instanceof List)) walk(v, path ? "${path}.${k}".toString() : (k as String), depth + 1) }
+}
+walk(doc, '', 0)
 return out
 }
 void dFlatten(Object node, String path, Map out) {
@@ -8568,7 +9111,7 @@ String renderProblem = null
 try { rendering = renderRule(rule) }
 catch (Exception e) { renderProblem = 'The hub could not read the whole rule back yet; finish the highlighted blocks.' }
 if (timing != null) { timing.renderMs = now() - phaseStarted; phaseStarted = now() }
-Map sentences = editorSentences(rule)
+Map sentences = editorSentences(renderWithNow(rule, inv, opts))
 if (timing != null) { timing.sentencesMs = now() - phaseStarted; phaseStarted = now() }
 String ruleHash = null
 try { ruleHash = jsonHash(rule, SCHEMA_DEFAULTS) } catch (Exception e) { ruleHash = null }
@@ -8594,7 +9137,9 @@ blockers = findings.findAll { (it.code as String)?.endsWith('_UNVERIFIED') || it
 simulationNote = 'Not simulated, because the rule does not pass validation yet.'
 }
 boolean blocked = findings.any { it.severity == SEV_BLOCK } || !v.complete || renderProblem != null
+findings = findings + editorSeasonal(rule, opts)
 List approvals = []
+Map nowValues = editorNowValues(rule, inv, opts)
 String status = blocked ? 'blocked' : ((findings.any { it.severity == SEV_WARN } || blockers || approvals) ? 'attention' : 'valid')
 Map body = [
 ok : true,
@@ -8607,6 +9152,9 @@ findings : findings.collect { Map f -> [code: f.code, severity: f.severity, path
 rendering : rendering,
 renderProblem : renderProblem,
 sentences : sentences,
+renderingNow : editorRenderingNow(rendering, rule, inv, opts),
+nowNotes : nowValues.notes,
+nowBounds : nowValues.bounds,
 simulation : simulation,
 simulationNote : simulationNote,
 coverage : coverage,
@@ -8618,10 +9166,25 @@ try { body.truth = editorTruth(rule, inv, opts) } catch (Exception e) { body.tru
 try { body.values = editorValues(inv) } catch (Exception e) { body.values = null }
 return [status: 200, body: body, rule: rule, receiptable: status != 'blocked' && blockers.isEmpty() && vActivatable(v)]
 }
+List editorRenderingNow(List rendering, Map rule, Map inv, Map opts) {
+if (!rendering || renderNowContext(inv, opts) == null) return null
+try { return renderRuleNow(rule, inv, opts) } catch (Exception e) { return null }
+}
+Map editorNowValues(Map rule, Map inv, Map opts) {
+try { return renderNowValues(rule, inv, opts) } catch (Exception e) { return [notes: [:], bounds: [:]] }
+}
+List editorSeasonal(Map rule, Map opts) {
+if (!(opts?.now instanceof Number) || opts.zone == null) return []
+try {
+int year = Instant.ofEpochMilli(opts.now as long).atZone(ZoneId.of(opts.zone as String)).getYear()
+return renderSeasonalAdvisories(rule, opts.lat, opts.lon, opts.zone as String, year)
+} catch (Exception e) { return [] }
+}
 Map editorTruth(Map rule, Map inv, Map opts) {
 Map sim = simNew(inv ?: invNew(), (opts?.now ?: 0L) as long, (opts?.zone ?: 'UTC') as String)
 ((Map) (opts?.sun ?: [:])).each { k, v -> simSetSun(sim, k as String, ((Map) v).sunrise as String, ((Map) v).sunset as String) }
 pSeedFromInventory(sim, inv ?: invNew())
+if (inv?.hsmStatus != null) simSeed(sim, LOCATION_DEVICE, 'hsmStatus', inv.hsmStatus, (opts?.now ?: 0L) as long)
 ((Map) (inv?.variables ?: [:])).each { k, v ->
 if (v instanceof Map && ((Map) v).value != null) ((Map) sim.variables).put(k as String, [value: ((Map) v).value])
 }
@@ -8733,7 +9296,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '6e483aefbb9b2e37'
+@Field static final String CHECKER_BUILD = 'c69380252d7d9b9c'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
@@ -8782,6 +9345,19 @@ problem = "the rule could not be read back or simulated: ${e.message}".toString(
 }
 return [validation: v, simulation: simulation, problem: problem]
 }
+Map checkerValuesNow(Map out, Map rule, Map inv, Map req) {
+Map opts = req?.opts instanceof Map ? req.opts : null
+if (out == null || out.error || out.checkerError || rule == null || renderNowContext(inv, opts) == null) return out
+try {
+Map rows = inv
+if (req.own instanceof Map) { rows = new LinkedHashMap(inv ?: [:]); rows.ruleVariables = req.own }
+out.renderingNow = renderRuleNow(rule, rows, opts)
+out.renderingNowNote = 'rendering with what the hub reads now in brackets (sun times today, device readings, variables, the mode, the next scheduled time); rendering without them is the one checked and kept'
+List adv = editorSeasonal(rule, opts)
+if (adv) out.advisories = adv
+} catch (Exception e) { }
+return out
+}
 Map checkerMcpTool(Map req) {
 Map args = (req.args ?: [:])
 Map inv = req.inv
@@ -8798,9 +9374,13 @@ case 'hai_authoring_guide':
 return [guide: authorSystem().replace(AUTHOR_TOOL_NAME, 'hai_propose_rule'), commands: CATALOGUE.keySet().sort()]
 case 'hai_render_rule':
 Map v = validateRule((Map) args.rule, inv)
-return [rendering: renderRule((Map) args.rule), findings: v.findings, activatable: vActivatable(v)]
+return checkerValuesNow([rendering: renderRule((Map) args.rule), findings: v.findings, activatable: vActivatable(v)],
+args.rule, inv, req)
 case 'hai_propose_rule':
-return proposeEvaluate((Map) args.rule, args.requirements, inv, req.active instanceof Map ? req.active : null, (req.opts ?: [:]))
+return checkerValuesNow(proposeEvaluate((Map) args.rule, args.requirements, inv, req.active instanceof Map ? req.active : null, (req.opts ?: [:])),
+args.rule, inv, req)
+case 'hai_values_now':
+return checkerValuesNow([:], args.rule, inv, req)
 }
 return [checkerError: 'CHECKER_NO_SUCH_OP', message: "HAI Checker has no MCP tool called ${req.name}.".toString()]
 }
