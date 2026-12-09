@@ -92,9 +92,11 @@ def uninstalled() {
 unschedule()
 unsubscribe()
 if (state.usesHubVars != false) { try { removeAllInUseGlobalVar() } catch (Exception e) { } }
+RULE_COLD_PARTS.each { String part -> ruleColdDrop(part) }
+[RULE_COLD, RULE_TRACE_SAVED, SHADOW_RUNS_HELD].each { ((Map) it).remove(app.id as String) }
 }
 Map ruleRetainedDoc(String epoch) {
-Map rt = state.rt
+Map rt = ruleRtLoad()
 if (rt == null || epoch == null) return null
 Map docs = rt.docs
 Object got = docs == null ? null : docs.get(epoch.toString())
@@ -102,13 +104,13 @@ return got instanceof Map ? got : null
 }
 Map ruleAdoptRetainedDoc(String epoch, Map doc) {
 if (epoch == null || !(doc instanceof Map)) return [ok: false, code: 'BAD_ARGS']
-Map rt = state.rt
+Map rt = ruleRtLoad()
 if (rt == null) return [ok: false, code: 'NO_STATE']
 Map docs = rt.docs
 if (docs == null) { docs = [:]; rt.docs = docs }
 docs.put(epoch.toString(), doc)
-state.rt = rt
-Map back = ((Map) ((Map) state.rt).docs).get(epoch.toString())
+ruleRtSave(rt)
+Map back = ruleRetainedDoc(epoch.toString())
 return back instanceof Map ? [ok: true] : [ok: false, code: 'NOT_STORED']
 }
 String ruleStatusText() {
@@ -125,7 +127,7 @@ if (rt.firstCommittedAt) rows << ruleRow('Created', ruleWhen(rt.firstCommittedAt
 else rows << ruleRow('Created', 'not recorded')
 Map committed = rt.committed
 if (committed != null && committed.at) rows << ruleRow('Last changed', ruleWhen(committed.at as long))
-Map lastRun = ruleLastRun(rt)
+Map lastRun = ruleLastRun([trace: rtTraceView(rulePlat(), rt)])
 if (lastRun != null) {
 String how = lastRun.how ? " - ${lastRun.how}".toString() : ' - still running'
 rows << ruleRow('Last run', (ruleWhen(lastRun.at as long) + how).toString())
@@ -189,6 +191,128 @@ if (best == null || at < best) best = at
 }
 return best
 }
+@Field static final List RULE_COLD_RT_KEYS = ['docs', 'writableVariables', 'knownRules']
+@Field static final List RULE_COLD_PARTS = ['cold', 'trace', 'shadow']
+@Field static final java.util.concurrent.ConcurrentHashMap RULE_COLD = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap RULE_TRACE_SAVED = new java.util.concurrent.ConcurrentHashMap()
+@Field static final java.util.concurrent.ConcurrentHashMap SHADOW_RUNS_HELD = new java.util.concurrent.ConcurrentHashMap()
+String ruleColdFile(String part) { return "hai-rule-${app.id}-${part}.json".toString() }
+Object ruleColdRead(String part) {
+try {
+byte[] b = downloadHubFile(ruleColdFile(part))
+if (b == null || b.length == 0) return null
+return rtCopy(new groovy.json.JsonSlurper().parseText(new String(b, 'UTF-8')))
+} catch (Exception e) {
+return null
+}
+}
+boolean ruleColdWrite(String part, Object v) {
+try {
+uploadHubFile(ruleColdFile(part), groovy.json.JsonOutput.toJson(v).getBytes('UTF-8'))
+return true
+} catch (Exception e) {
+log.warn "HAI rule ${app.id}: ${ruleColdFile(part)} was not written (${e.message}); kept in state instead"
+return false
+}
+}
+void ruleColdDrop(String part) { try { deleteHubFile(ruleColdFile(part)) } catch (Exception e) { } }
+Map ruleCold(String key) {
+if (key == null) return null
+String id = app.id as String
+Map e = RULE_COLD.get(id)
+if (e != null && e.k == key && e.lost != true) return e.v
+Object f = ruleColdRead('cold')
+Map v = null
+if (f instanceof Map && ((Map) f).k == key && ((Map) f).v instanceof Map) v = ((Map) f).v
+else if (f instanceof Map && ((Map) f).pk == key && ((Map) f).pv instanceof Map) v = ((Map) f).pv
+if (v == null) {
+if (e?.lost != true || e.k != key) log.error "HAI rule ${app.id}: its rule documents (${ruleColdFile('cold')}) could not be read; open the rule in the editor and put it on the hub again"
+RULE_COLD.put(id, [k: key, v: null, h: [docs: [:]].hashCode(), lost: true])
+return null
+}
+RULE_COLD.put(id, [k: key, v: v, h: v.hashCode()])
+return v
+}
+Map ruleRtLoad() {
+Object held = state.rt
+if (!(held instanceof Map)) return null
+Map rt = new LinkedHashMap((Map) held)
+if (rt.coldKey == null) return rt
+Map v = ruleCold(rt.coldKey as String)
+if (v != null) v.each { k, x -> if (!rt.containsKey(k)) rt.put(k, x instanceof Map ? new LinkedHashMap((Map) x) : x) }
+if (!(rt.docs instanceof Map)) rt.docs = [:]
+rt.remove('coldKey')
+return rt
+}
+void ruleRtSave(Map m) {
+Map v = [:]
+RULE_COLD_RT_KEYS.each { String k -> if (m.get(k) != null) v.put(k, m.get(k)) }
+if (v.isEmpty()) { state.rt = m; return }
+String had = state.rt instanceof Map ? (((Map) state.rt).coldKey as String) : null
+String key = ruleColdKeep(v, had)
+if (key == null) { Map keep = new LinkedHashMap(m); keep.remove('coldKey'); state.rt = keep; return }
+Map out = new LinkedHashMap(m)
+RULE_COLD_RT_KEYS.each { out.remove(it) }
+out.coldKey = key
+state.rt = out
+}
+String ruleColdKeep(Map v, String had) {
+String id = app.id as String
+int h = v.hashCode()
+Map e = RULE_COLD.get(id)
+if (had != null && e != null && e.k == had && e.h == h) return had
+String key = "${now()}-${Integer.toHexString(h)}".toString()
+Map file = [k: key, v: v]
+if (had != null && e != null && e.k == had && e.v instanceof Map) { file.pk = had; file.pv = e.v }
+if (!ruleColdWrite('cold', file)) return null
+RULE_COLD.put(id, [k: key, v: v, h: h])
+return key
+}
+Map ruleTraceHeld() {
+String id = app.id as String
+Object e = RULE_TRACE_SAVED.get(id)
+if (e instanceof Map) return ((Map) e).none == true ? null : e
+Object got = state.rtTrace instanceof Map ? state.rtTrace : ruleColdRead('trace')
+RULE_TRACE_SAVED.put(id, got instanceof Map ? got : [none: true])
+return got instanceof Map ? got : null
+}
+void ruleTraceKeep(Map m) {
+String id = app.id as String
+Map e = RULE_TRACE_SAVED.get(id)
+boolean same = e != null && e.none != true && e.id == m.id && e.h == m.h && state.rtTrace == null
+if (!same && !ruleColdWrite('trace', m)) { state.rtTrace = m; RULE_TRACE_SAVED.put(id, m); return }
+RULE_TRACE_SAVED.put(id, m)
+if (state.rtTrace != null) state.remove('rtTrace')
+}
+List ruleShadowRunsOf(Map sh) {
+if (sh == null) return []
+if (sh.runs instanceof List) return sh.runs
+String k = sh.rk as String
+if (k == null) return []
+String id = app.id as String
+Map e = SHADOW_RUNS_HELD.get(id)
+if (e != null && e.k == k) return e.runs
+Object f = ruleColdRead('shadow')
+List runs = f instanceof Map && ((Map) f).k == k && ((Map) f).runs instanceof List ? ((Map) f).runs : []
+SHADOW_RUNS_HELD.put(id, [k: k, runs: runs])
+return runs
+}
+void ruleShadowRunsSet(Map sh, List runs) {
+String id = app.id as String
+if (runs == null || runs.isEmpty()) {
+if (sh.rk != null) ruleColdDrop('shadow')
+sh.remove('rk'); sh.remove('runs'); SHADOW_RUNS_HELD.remove(id)
+return
+}
+String k = "${now()}".toString()
+if (ruleColdWrite('shadow', [k: k, runs: runs])) { sh.rk = k; sh.remove('runs'); SHADOW_RUNS_HELD.put(id, [k: k, runs: runs]) }
+else { sh.runs = runs; sh.remove('rk') }
+}
+void ruleColdMoveOld() {
+if (state.rtTrace instanceof Map) ruleTraceKeep((Map) state.rtTrace)
+Map sh = ruleShadowState()
+if (sh?.runs instanceof List) { ruleShadowRunsSet(sh, sh.runs); state.shadow = sh }
+}
 Map rulePlat() {
 return [
 now : { Object u -> now() },
@@ -206,14 +330,20 @@ command : { List a -> ruleCommand(a[0] as String, a[1] as String, a[2]) },
 listen : { Object dev, Object attr -> ruleListen(dev as String, attr as String) },
 unlistenAll : { Object u -> unsubscribe(); ruleShadowDropped() },
 timerAt : { List a -> runOnce(new Date(a[0] as long), a[1] as String, [data: a[2], overwrite: false]) },
+gateAt : { Object at -> if (at instanceof Number) runOnce(new Date(Math.max((at as long) + 1000L, now() + 1000L)), 'haiGate', [overwrite: true]) else unschedule('haiGate') },
 unscheduleHandler: { Object h -> unschedule(h as String) },
 timerIn : { List a -> runInMillis(a[0] as long, a[1] as String, [data: a[2], overwrite: false]) },
 atomicGet : { Object k -> atomicState[k as String] },
 atomicPut : { List a -> atomicState[a[0] as String] = a[1] },
 sendNow : { Object u -> true },
 idle : { Object b -> if ((state.haiIdle == true) != (b == true)) { if (b == true) state.haiIdle = true else state.remove('haiIdle') } },
-loadState : { Object u -> state.rt },
-saveState : { Map m -> state.rt = m; ruleShadowSync(m) },
+loadState : { Object u -> ruleRtLoad() },
+saveState : { Map m -> ruleRtSave(m); if (state.rtTrace != null || ((Map) state.shadow)?.runs != null) ruleColdMoveOld(); ruleShadowSync(m) },
+loadTrace : { Object u -> ruleTraceHeld() },
+saveTrace : { Map m -> ruleTraceKeep(m) },
+attributes : { Object dev -> def d = ruleDevice(dev as String); d == null ? null : rtDeviceAttributes(d) },
+deviceName : { Object dev -> ruleDevice(dev as String)?.displayName?.toString() },
+quiet : { Object q -> if (state.haiQuiet != q) { if (q == null) state.remove('haiQuiet') else state.haiQuiet = q } },
 execId : { Object u -> "${now()}-${UUID.randomUUID()}".toString() },
 selfId : { Object u -> app.id?.toString() },
 variable : { Object name -> def g = getGlobalVar(name as String); g == null ? null : [g.value, g.type?.toString()] },
@@ -384,7 +514,9 @@ Object number = null
 try { number = evt.numericValue } catch (Exception e) { number = null }
 Object at = null
 try { at = evt.date?.getTime() } catch (Exception e) { at = null }
-rtOnEvents(rulePlat(), rtEventsFrom(evt.deviceId, evt.name as String, evt.value, number, at, evt.id, evt.type))
+List evs = rtEventsFrom(evt.deviceId, evt.name as String, evt.value, number, at, evt.id, evt.type)
+if (rtQuietEvent(state.haiQuiet, evs, app.id, now())) return
+rtOnEvents(rulePlat(), evs)
 }
 def haiLocation(evt) {
 if (ruleAsleep()) return
@@ -455,7 +587,7 @@ rtOnReturn(rulePlat(), evt.value as String, d)
 }
 def haiRulePausedEvent(evt) {
 if (evt.value == state.rt?.ruleId) return
-if (!(state.rt instanceof Map) || !rtNamesRule((Map) state.rt, evt.value)) return
+if (!(state.rt instanceof Map) || !rtNamesRule(ruleRtLoad(), evt.value)) return
 Map d = ruleVerified(evt, 'pause notice')
 if (d == null) return
 Long at = null
@@ -502,6 +634,7 @@ reply = [error: e.message]
 rtOnNetReply(rulePlat(), data?.run, data?.token, reply)
 }
 def haiTimer(Map data) { if (ruleAsleep()) return; rtOnTimer(rulePlat(), data?.token as String, 'timer') }
+def haiGate() { if (ruleAsleep()) return; rtOnGate(rulePlat()) }
 def haiContinue(Map data) { rtOnTimer(rulePlat(), data?.token as String, 'continuation') }
 def haiCommit(Map data) { rtCommit(rulePlat(), data?.claimId as String) }
 @Field static final long SHADOW_CAP_MS = 600000L
@@ -518,7 +651,8 @@ String rid = rt?.ruleId as String
 if (rid == null || !rid.startsWith('rm:')) return null
 Map rec = ((Map) (((Map) (rt.world ?: [:])).rules ?: [:])).get(rid)
 if (rec == null || rec.disabled != true) return null
-Object d = ((Map) (rt.docs ?: [:])).get(rec.epoch?.toString())
+Map docs = rt.docs instanceof Map ? rt.docs : (ruleCold(rt.coldKey as String)?.docs ?: [:])
+Object d = docs.get(rec.epoch?.toString())
 return d instanceof Map ? d : null
 }
 Map ruleShadowState() { return state.shadow instanceof Map ? new LinkedHashMap((Map) state.shadow) : null }
@@ -528,7 +662,7 @@ if (sh?.subs == null) return
 sh.remove('subs')
 state.shadow = sh
 }
-void ruleShadowSync(Map rt, boolean tell = false) {
+void ruleShadowSync(Map rt, boolean tell = false, boolean wake = false) {
 try {
 Map doc = ruleShadowDoc(rt)
 Map sh = ruleShadowState()
@@ -537,9 +671,23 @@ if (sh?.on == true) { unschedule('haiShadowEnd'); unschedule('haiShadowTime'); s
 return
 }
 boolean changed = sh?.on != true
-if (sh == null) sh = [runs: []]
+if (sh == null) sh = [:]
 sh.on = true
-if (sh.h != rt.activeHash) { sh.h = rt.activeHash; sh.runs = []; sh.since = now(); ['w', 'ta', 'mt'].each { sh.remove(it) }; changed = true }
+if (sh.h != rt.activeHash) {
+sh.h = rt.activeHash; ruleShadowRunsSet(sh, []); sh.since = now(); ['w', 'ta', 'mt', 'rest', 'watch'].each { sh.remove(it) }
+if (state.shadowWatch == true) sh.watch = true
+changed = true
+}
+if (!wake && sh.watch != true && sh.rest == null && !(sh.w instanceof Map)) { sh.rest = [why: ruleShadowRestWhy((Map) sh.s) ?: 'held', at: now(), h: sh.h]; changed = true }
+if (sh.rest instanceof Map) {
+if (ruleShadowStand(sh, rt)) changed = true
+if (tell || changed) {
+if (!(sh.s instanceof Map)) sh.s = ruleShadowLight(doc, sh).findAll { k, v -> !(k in ['nt', 'nn', 'ws']) }
+ruleShadowAnnounce(rt.ruleId as String, [s: ((Map) sh.s).findAll { k, v -> k != 'nw' } + [rest: ((Map) sh.rest).why]])
+}
+if (changed) state.shadow = sh
+return
+}
 List want = ruleShadowSlots(doc)
 if (sh.subs != want) { ruleShadowListen(want, (sh.subs ?: []), sh, rt.ruleId as String); sh.subs = want; changed = true }
 if (sh.wsub != ruleShadowCells(doc).watch) { ruleShadowKeepWatch(doc, sh); changed = true }
@@ -553,6 +701,8 @@ if (changed || tell) {
 Map light = ruleShadowLight(doc, sh)
 Map kept = light.findAll { k, v -> !(k in ['nt', 'nn', 'ws']) }
 if (sh.s != kept) { sh.s = kept; changed = true }
+String why = wake ? null : sh.watch == true ? ruleShadowWatchWhy(kept) : ruleShadowRestWhy(kept)
+if (why != null) { ruleShadowRest(sh, rt, why); light = kept + [rest: why]; changed = true }
 ruleShadowAnnounce(rt.ruleId as String, [s: light])
 }
 if (changed) state.shadow = sh
@@ -560,13 +710,40 @@ if (changed) state.shadow = sh
 log.warn "HAI rule ${rt?.ruleId}: shadowing could not be set up (${e.message})"
 }
 }
+String ruleShadowRestWhy(Map s) {
+if (!(s instanceof Map)) return null
+if (s.l == 'green') return 'green'
+if (s.l == 'grey' && s.g != null && !(s.g as String).contains('is paused')) return 'grey'
+return null
+}
+String ruleShadowWatchWhy(Map s) {
+String why = ruleShadowRestWhy(s)
+if (why != null) return why
+return s instanceof Map && s.l == 'red' ? 'red' : null
+}
+void ruleShadowRest(Map sh, Map rt, String why) {
+sh.rest = [why: why, at: now(), h: sh.h]
+sh.remove('watch')
+ruleShadowStand(sh, rt)
+log.info "HAI rule ${rt?.ruleId}: shadowing stopped, ${why == 'green' ? 'it matched Rule Machine' : why == 'red' ? 'it did not match Rule Machine' : why == 'grey' ? 'it cannot be checked' : 'checked only when a person asks'}"
+}
+boolean ruleShadowStand(Map sh, Map rt) {
+boolean had = sh.subs != null || sh.wsub != null || sh.next != null || sh.w != null
+if (!had) return false
+unschedule('haiShadowEnd')
+unschedule('haiShadowTime')
+if (((List) (rt?.subs ?: [])).isEmpty()) unsubscribe()
+['subs', 'wsub', 'next', 'w', 'mt', 'ta'].each { sh.remove(it) }
+SHADOW_OPEN.put(app.id as String, 0L)
+return true
+}
 Map ruleShadowLight(Map doc, Map sh) {
-Map s = coreShadowLight(doc, sh.runs, sh.since)
+Map s = coreShadowLight(doc, ruleShadowRunsOf(sh), sh.since)
 if (sh.next != null) s.nt = ((List) sh.next)[0]
 if (sh.mt != null) s.mt = sh.mt
 ruleShadowLater(doc, sh, s)
 if (sh.err instanceof Map) s.e = [at: ((Map) sh.err).t, msg: ((Map) sh.err).msg]
-if (s.g == null && sh.next == null && !((List) (sh.subs ?: [])).any { ((List) it)[1] != SHADOW_DONE_EVENT }) s.nw = 1
+if (s.g == null && sh.rest == null && sh.next == null && !((List) (sh.subs ?: [])).any { ((List) it)[1] != SHADOW_DONE_EVENT }) s.nw = 1
 return s
 }
 void ruleShadowLater(Map doc, Map sh, Map s) {
@@ -654,7 +831,7 @@ descriptionText: "HAI clone ${rid}: shadow light".toString())
 }
 def haiShadowTrig(evt) {
 Map sh = ruleShadowState()
-if (sh?.on != true) return
+if (sh?.on != true || sh.rest != null) return
 Map rt = state.rt
 Map doc = ruleShadowDoc(rt)
 if (doc == null) return
@@ -759,7 +936,7 @@ String where = 'reading its state'
 Map sh = null
 try {
 sh = ruleShadowState()
-if (sh?.on != true) return
+if (sh?.on != true || sh.rest != null) return
 Map rt = state.rt
 Map doc = ruleShadowDoc(rt)
 if (doc == null) return
@@ -1051,7 +1228,7 @@ Map w = sh.remove('w')
 w.span = Math.min(now(), w.until as long) - (w.at as long)
 if (cut) w.cut = true
 if (ruleShadowRmPaused(rt) == true) w.rmPaused = true
-List past = ((List) (sh.runs ?: [])).collect { Object r -> ((Map) r).findAll { k, v -> k != 'st' } }
+List past = ruleShadowRunsOf(sh).collect { Object r -> ((Map) r).findAll { k, v -> k != 'st' } }
 Map body = [rule: rt.ruleId, doc: doc, rec: w, past: past, since: sh.since]
 if (sh.next != null) body.nt = ((List) sh.next)[0]
 if (sh.mt != null) body.mt = sh.mt
@@ -1086,7 +1263,7 @@ Map sh = ruleShadowState()
 if (sh == null) return [ok: false, message: 'This clone is not being shadowed.']
 Map s = sh.s instanceof Map ? sh.s : null
 if (s == null) { Map doc = ruleShadowDoc((Map) state.rt); if (doc != null) s = ruleShadowLight(doc, sh) }
-return [ok: true, runs: sh.runs ?: [], s: s, watching: sh.w instanceof Map, since: sh.since, sent: ruleShadowSentProbe()]
+return [ok: true, runs: ruleShadowRunsOf(sh), s: s, watching: sh.w instanceof Map, since: sh.since, sent: ruleShadowSentProbe()]
 }
 List ruleShadowSentProbe() {
 List out = []
@@ -1114,6 +1291,12 @@ Map rt = state.rt
 Map doc = ruleShadowDoc(rt)
 if (sh == null || doc == null) return [ok: false, message: 'This clone is not being shadowed.']
 if (sh.w instanceof Map) return [ok: false, message: 'A run is being watched right now. Try again in a minute.']
+if (sh.rest != null) {
+sh.remove('rest')
+state.shadow = sh
+ruleShadowSync(rt, false, true)
+sh = ruleShadowState()
+}
 String rmId = (rt.ruleId as String).replaceFirst('^rm:', '')
 ruleShadowOpen(sh, doc, rt, -1, [], null, null, now())
 state.shadow = sh
@@ -1126,12 +1309,17 @@ if (evt.value != state.rt?.ruleId) return
 Map d = ruleVerified(evt, 'shadow verdict', true)
 Map sh = ruleShadowState()
 if (!(d?.run instanceof Map) || sh == null || (d.hash != null && d.hash != sh.h)) return
-List runs = new ArrayList((List) (sh.runs ?: []))
+List runs = new ArrayList(ruleShadowRunsOf(sh))
 runs << d.run
 if (runs.size() > SHADOW_RUNS) runs = new ArrayList(runs.subList(runs.size() - SHADOW_RUNS, runs.size()))
 runs = runs.withIndex().collect { Object r, int i -> Map m = r; (i >= runs.size() - 5 || m.v == 'd') ? m : m.findAll { k, v -> k != 'st' } }
-sh.runs = runs
+ruleShadowRunsSet(sh, runs)
 sh.s = d.s
+String why = sh.watch == true ? ruleShadowWatchWhy((Map) d.s) : (ruleShadowRestWhy((Map) d.s) ?: 'held')
+if (sh.rest == null && why != null) {
+ruleShadowRest(sh, state.rt, why)
+ruleShadowAnnounce(evt.value as String, [s: ((Map) d.s) + [rest: why]])
+}
 state.shadow = sh
 }
 Map haiBuild() { return [build: RT_CHILD_BUILD, version: RT_VERSION] }
@@ -1145,15 +1333,19 @@ List have = ((settings.ruleDevices ?: []) as List).collect { rtBareId(it.id?.toS
 if (have != ok.sort()) app.updateSetting('ruleDevices', [type: 'capability.*', value: ok])
 Map mine = ((purposes ?: [:]) as Map).findAll { k, v -> ok.contains(rtBareId(k)) }
 ruleKeyTake(options?.ruleKey)
+if (options?.containsKey('shadowWatch')) {
+if (options.shadowWatch == true && state.shadowWatch != true) state.shadowWatch = true
+else if (options.shadowWatch != true && state.shadowWatch != null) state.remove('shadowWatch')
+}
 Map out = rtSetAllow(rulePlat(), ok, mine, options?.writableVariables, options?.rules, options?.paused, options?.modeAllowed == true,
 options?.switched instanceof Map ? options.switched : null, options?.hubPowerAllowed == true)
 ruleShadowSync((Map) state.rt, true)
 return out
 }
 Map haiStage(Map doc, String ruleHash, String challengeId, String claimId, Object baseEpoch, Object expiresAt,
-Object startStopped = false) {
+Object startStopped = false, Object commitNow = false) {
 return rtStage(rulePlat(), doc, ruleHash, challengeId, claimId, baseEpoch as int, expiresAt as long,
-startStopped instanceof String ? startStopped : startStopped == true)
+startStopped instanceof String ? startStopped : startStopped == true, commitNow == true)
 }
 Map haiLifecycle(String op, String runId) { return rtLifecycle(rulePlat(), op, runId) }
 Map haiOverdue(Object parentNow, List allow, Object lastWatchdogAt, Object allowHash = null) {
@@ -1758,7 +1950,7 @@ return v.toString()
 ]
 @Field static final List HAI_OWN_FILES = [
 'hai-(editor|migration|help|toolkit)(-dev)?[.]html', 'hai-editor-specs(-dev)?[.]json', 'hai-author-guide(-dev)?[.]txt', 'hai-am-(capabilities|state)(-dev)?[.]json',
-'hai-engine-[0-9]+-[a-z0-9_]+[.]json', 'hai-backup-(dev-)?[0-9]{8}[.]json', 'ham-decode(-detail)?(-dev)?[.]json',
+'hai-engine-[0-9]+-[a-z0-9_]+[.]json', 'hai-rule-[0-9]+-(cold|trace|shadow)[.]json', 'hai-backup-(dev-)?[0-9]{8}[.]json', 'ham-decode(-detail)?(-dev)?[.]json',
 ]
 String schemaFileProblem(Object name) {
 String n = name == null ? '' : name.toString()
@@ -1901,6 +2093,14 @@ long coreNow(Map w) { Closure f = corePort(w, 'now'); return f() as long }
 int coreEpoch(Map w) { Closure f = corePort(w, 'restartEpoch'); return f() as int }
 String coreZone(Map w) { Closure f = corePort(w, 'zone'); return f() as String }
 Map coreInv(Map w) { Closure f = corePort(w, 'inventory'); return f() }
+Set coreAttributes(Map w, String dev) {
+Closure f = corePort(w, 'attributes')
+return (Set) (f != null ? f(dev) : invDevice(coreInv(w), dev)?.attributes)
+}
+String coreDeviceName(Map w, String dev) {
+Closure f = corePort(w, 'deviceName')
+return (String) (f != null ? f(dev) : invDevice(coreInv(w), dev)?.name)
+}
 Map coreDevice(Map w, String dev) {
 Closure f = corePort(w, 'device')
 return f != null ? f(dev) : invDevice(coreInv(w), dev)
@@ -2365,6 +2565,7 @@ Object reqLeaf = cause.remove('requiredLeaf')
 String req = (cause.remove('required') ?: coreRequired(w, rec, null, reqSeen)) as String
 if (req != LOGIC_TRUE) {
 if (reqLeaf == null) reqLeaf = coreFailingLeaf((List) reqSeen.trace)
+if (w.reqQuiet == true && cause.kind in CORE_GATED_CAUSES) return 'requiredExpression'
 Map entry = [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]
 if (reqLeaf != null) entry.leaf = reqLeaf
 coreLog(w, 'notAdmitted', entry); return 'requiredExpression'
@@ -2414,6 +2615,8 @@ coreLog(w, 'parallelLimit', [rule: rec.id, limit: limit]); return 'parallelLimit
 coreStartRun(w, rec, cause, depth)
 return null
 }
+@Field static final List CORE_GATED_CAUSES = ['deviceAttribute', 'threshold', 'button', 'mode', 'hubVariable', 'hsmStatus', 'hsmAlert',
+'locationEvent', 'schedule', 'periodic', 'duration', 'rulePaused']
 String coreRequired(Map w, Map rec, Map adm, Map seen = null) {
 Map doc = rec.doc
 Map ev = adm?.event
@@ -2423,6 +2626,66 @@ Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> co
 if (seen != null) seen.trace = out.trace
 return out.value as String
 } finally { w.remove('hypothetical') }
+}
+Long coreRequiredNextChange(Map w, Map rec) {
+Map doc = rec.doc
+if (!(doc?.requiredExpression instanceof Map)) return null
+long now = coreNow(w)
+ZonedDateTime local = coreLocal(w, now)
+LocalDate today = local.toLocalDate()
+long midnight = today.plusDays(1).atStartOfDay(local.getZone()).toInstant().toEpochMilli()
+Long best = null
+Closure keep = { Object at -> if (at instanceof Number && (at as long) > now && (best == null || (at as long) < best)) best = at as long }
+Closure walk
+walk = { Object n ->
+if (!(n instanceof Map)) return
+Map node = n
+if (node.of instanceof List) { ((List) node.of).each { walk(it) }; return }
+if (node.of instanceof Map) { walk(node.of); return }
+String type = node.type as String
+if (type == 'dayOfWeek') keep(midnight)
+else if (type == 'timeWindow') {
+boolean any = false
+(-1..2).each { int d ->
+Map win = coreWindowFor(w, node, today.plusDays(d), doc)
+if (win == null || win.unresolvable || win.empty) return
+any = true
+keep(((ZonedDateTime) win.from).toInstant().toEpochMilli())
+keep(((ZonedDateTime) win.to).toInstant().toEpochMilli())
+}
+if (!any) keep(midnight)
+} else if (type == 'dateRange') {
+String f = coreDateBound(w, doc, node.from), t = node.to == null ? f : coreDateBound(w, doc, node.to)
+if (f == null || t == null) { keep(midnight); return }
+boolean inNow = coreDateInside(today, f, t)
+for (int d = 1; d <= 367; d++) {
+LocalDate day = today.plusDays(d)
+if (coreDateInside(day, f, t) != inNow) { keep(day.atStartOfDay(local.getZone()).toInstant().toEpochMilli()); break }
+}
+} else if (type == 'timeSince') {
+Long last = coreTimeSinceLast(w, doc, node)
+long len = node.seconds != null ? (node.seconds as long) * 1000L : 0L
+if (last != null && node.seconds != null) keep(last + len)
+if (node.attribute == null && node.op == 'below' && (last == null || last + len <= now)) keep(now + Math.max(len, 60000L))
+}
+}
+walk(doc.requiredExpression)
+return best
+}
+Long coreTimeSinceLast(Map w, Map doc, Map node) {
+String dev = coreRefId(doc, node.ref)
+Long last = null
+if (node.attribute != null) {
+Map cur = coreRead(w, dev, node.attribute)
+if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
+else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
+} else {
+((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
+Long t = coreRead(w, dev, a)?.ts as Long
+if (t != null && (last == null || t > last)) last = t
+}
+}
+return last
 }
 Map coreFailingLeaf(List trace) {
 Map hit = (trace ?: []).find { Object o -> o instanceof Map && (((Map) o).value == LOGIC_FALSE || ((Map) o).value == LOGIC_UNKNOWN) }
@@ -2604,18 +2867,7 @@ if (mode == null) return [LOGIC_UNKNOWN, null]
 return [want.contains(mode) ? LOGIC_TRUE : LOGIC_FALSE, mode]
 }
 if (type == 'timeSince') {
-String dev = coreRefId(doc, node.ref)
-Long last = null
-if (node.attribute != null) {
-Map cur = coreRead(w, dev, node.attribute)
-if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
-else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
-} else {
-((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
-Long t = coreRead(w, dev, a)?.ts as Long
-if (t != null && (last == null || t > last)) last = t
-}
-}
+Long last = coreTimeSinceLast(w, doc, node)
 if (last == null) return [LOGIC_UNKNOWN, 'never seen']
 long elapsed = coreNow(w) - last
 boolean ok = node.op == 'below' ? elapsed < (node.seconds as long) * 1000L : elapsed >= (node.seconds as long) * 1000L
@@ -2629,13 +2881,7 @@ if (type == 'dateRange') {
 LocalDate today = coreLocal(w, coreNow(w)).toLocalDate()
 String f = coreDateBound(w, doc, node.from), t = node.to == null ? f : coreDateBound(w, doc, node.to)
 if (f == null || t == null) return [LOGIC_UNKNOWN, today.toString()]
-boolean inside
-if (f.size() == 10 && t.size() == 10) inside = !today.isBefore(LocalDate.parse(f)) && !today.isAfter(LocalDate.parse(t))
-else {
-String md = today.toString().substring(5), a = f.substring(f.size() - 5), b = t.substring(t.size() - 5)
-inside = a <= b ? (md >= a && md <= b) : (md >= a || md <= b)
-}
-return [inside ? LOGIC_TRUE : LOGIC_FALSE, today.toString()]
+return [coreDateInside(today, f, t) ? LOGIC_TRUE : LOGIC_FALSE, today.toString()]
 }
 if (type == 'timeWindow') {
 Boolean inside = coreInWindow(w, node, doc)
@@ -2644,6 +2890,11 @@ if (inside == null) return [LOGIC_UNKNOWN, when]
 return [inside ? LOGIC_TRUE : LOGIC_FALSE, when]
 }
 return [LOGIC_UNKNOWN, null]
+}
+boolean coreDateInside(LocalDate day, String f, String t) {
+if (f.size() == 10 && t.size() == 10) return !day.isBefore(LocalDate.parse(f)) && !day.isAfter(LocalDate.parse(t))
+String md = day.toString().substring(5), a = f.substring(f.size() - 5), b = t.substring(t.size() - 5)
+return a <= b ? (md >= a && md <= b) : (md >= a || md <= b)
 }
 String coreDateBound(Map w, Map doc, Object x) {
 Object v = x instanceof Map ? coreOperand(w, null, doc, x) : x
@@ -2747,7 +2998,7 @@ Map kept = new LinkedHashMap((Map) (rec.captured ?: [:]))
 ((List) a.refs).each { Object k ->
 String dev = coreRefId(doc, k)
 Map vals = [:]
-Set has = (Set) invDevice(coreInv(w), dev)?.attributes
+Set has = coreAttributes(w, dev)
 CAPTURE_ATTRIBUTES.each { String at ->
 if (has != null && !has.contains(at)) return
 Object v = coreRead(w, dev, at)?.value
@@ -4191,7 +4442,7 @@ void coreArmSchedules(Map w, Map rec) {
 if (((Map) t).kind in ['schedule', 'periodic']) coreArmNextOccurrence(w, rec, ti, coreLocal(w, coreNow(w)).toLocalDateTime())
 }
 }
-void coreArmNextOccurrence(Map w, Map rec, int ti, LocalDateTime after) {
+void coreArmNextOccurrence(Map w, Map rec, int ti, LocalDateTime after, Long floor = null) {
 Map trig = ((List) rec.doc.triggers)[ti]
 Map cron = trig.kind == 'periodic' ? timeCronParse(trig.cron) : null
 if (cron?.error) return
@@ -4216,7 +4467,7 @@ if (timeResolveOccurrence(intended.plusSeconds(mid), coreZone(w)).status == TIME
 from = intended.plusSeconds(lo).minusSeconds(1)
 continue
 }
-if (when > coreNow(w)) {
+if (when > (floor != null ? (floor as long) : coreNow(w))) {
 String oid = timeOccurrenceId("${rec.id}#${rec.epoch}#${ti}".toString(), intended, (ZonedDateTime) occ.instant)
 Map timer = [at: when, kind: 'schedule', rule: rec.id, trigger: ti, epoch: rec.epoch, occurrence: oid, status: occ.status]
 if (coreScheduleGen(rec, ti) > 0) timer.gen = coreScheduleGen(rec, ti)
@@ -4365,8 +4616,7 @@ coreSchedule(w, [at: coreNow(w), kind: 'variableChanged', variable: vid, value: 
 String coreExpandText(Map w, Map run, Map doc, String text) {
 if (text == null || !text.contains('%')) return text
 Map cause = (run?.waitEvent ?: run?.cause ?: [:])
-Map inv = coreInv(w)
-String dev = cause.device != null ? ((invDevice(inv, cause.device as String)?.name ?: cause.device) as String) : ''
+String dev = cause.device != null ? ((coreDeviceName(w, cause.device as String) ?: cause.device) as String) : ''
 ZonedDateTime at = coreLocal(w, coreNow(w))
 String date = at.toLocalDate().toString()
 String time = String.format('%02d:%02d', at.getHour(), at.getMinute())
@@ -4386,7 +4636,7 @@ try { return java.time.format.DateTimeFormatter.ofPattern(f.group(2)).format(at)
 }
 Map ref = ((Map) (doc.refs ?: [:])).values().find { it instanceof Map && ((Map) it).kind == 'variable' && ((Map) it).name == key }
 String vid = ref != null ? coreVarId(doc.id, ref.id as String) :
-(((Map) (inv.variables ?: [:])).containsKey(HUB_VARIABLE_PREFIX + key) ? HUB_VARIABLE_PREFIX + key : null)
+(((Map) (coreInv(w).variables ?: [:])).containsKey(HUB_VARIABLE_PREFIX + key) ? HUB_VARIABLE_PREFIX + key : null)
 if (vid == null) return m[0] as String
 Map cell = readVariable(vid)
 Object v = cell != null ? cell.value : ref?.initial
@@ -4438,12 +4688,11 @@ coreCommand(w, run, doc, next, "${path}.d${next.n}".toString())
 List coreRestorePlan(Map w, Map doc, Map a) {
 Map rec = w.rules.get(doc.id)
 Map captured = (rec?.captured ?: [:])
-Map inv = coreInv(w)
 List out = []
 ((List) a.refs).each { Object k ->
 String dev = coreRefId(doc, k)
 Map c = captured.get(dev)
-Map d = invDevice(inv, dev)
+Map d = c == null ? null : coreDevice(w, dev)
 if (c == null || d == null) return
 Set caps = (Set) (d.capabilities ?: [] as Set)
 boolean levelled = false
@@ -4870,7 +5119,7 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final String SHADOW_DONE_EVENT = 'haiShadowDone'
 @Field static final int SHADOW_RUNS = 20
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '8ad5a31ea636f4b6'
+@Field static final String RT_CHILD_BUILD = 'b2847c210710c4ff'
 @Field static final long RT_GRACE_MS = 30000L
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
@@ -4885,6 +5134,13 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final int RT_TRACE_ENTRY_BYTES = 256
 @Field static final int RT_TRACE_TEXT_CHARS = 64
 @Field static final int RT_REJECTIONS = 8
+@Field static final java.util.concurrent.ConcurrentHashMap RT_TRACES = new java.util.concurrent.ConcurrentHashMap()
+@Field static final int RT_TRACE_SAVED_BYTES = 1536
+@Field static final long RT_TRACE_SAVE_MS = 600000L
+@Field static final int RT_TRACE_SAVED_RUNS = 3
+@Field static final int RT_TRACE_SAVED_RING = 3
+@Field static final int RT_TRACE_SAVED_SIDE = 4
+@Field static final java.util.concurrent.ConcurrentHashMap RT_QUIET_SLOTS = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int RT_GATE_TRACE = 8
 @Field static final int RT_TERMINAL_INTENTS = 8
 @Field static final int RT_LEDGER_FULL = 4
@@ -4913,8 +5169,11 @@ void rtCanonInto(Object v, StringBuilder sb) {
 if (v == null) { sb.append('null'); return }
 if (v instanceof Map) {
 List keys = ((Map) v).keySet().collect { it.toString() }.sort()
-Map byText = [:]
+Map byText = v
+if (((Map) v).keySet().any { !(it instanceof String) }) {
+byText = [:]
 ((Map) v).each { Object k, Object x -> byText.put(k.toString(), x) }
+}
 sb.append('{')
 keys.eachWithIndex { String k, int i ->
 if (i > 0) sb.append(',')
@@ -4948,8 +5207,10 @@ return
 }
 rtCanonString(v.toString(), sb)
 }
+@Field static final java.util.regex.Pattern RT_CANON_PLAIN = ~/[^"\\\x00-\x1f]*/
 void rtCanonString(String s, StringBuilder sb) {
 sb.append('"')
+if (RT_CANON_PLAIN.matcher(s).matches()) { sb.append(s); sb.append('"'); return }
 for (int i = 0; i < s.length(); i++) {
 char c = s.charAt(i)
 if (c == ('"' as char)) sb.append('\\"')
@@ -5011,6 +5272,15 @@ if (n != null) ((Map) row.currentStates).put('numberOfButtons', [value: n])
 }
 return row
 }
+Set rtDeviceAttributes(Object dev) {
+try {
+Set attrs = [] as Set
+(dev.supportedAttributes as List).take(RT_MAX_ATTRIBUTES).each { a -> attrs << a.name.toString() }
+return attrs
+} catch (Exception e) {
+return null
+}
+}
 Map rtDeviceLite(Object dev) {
 Set caps = [] as Set
 try { dev.capabilities.each { c -> caps << c.name.toString() } } catch (Exception e) { }
@@ -5031,10 +5301,31 @@ if (ref.kind == 'variable' && ref.scope == 'rule' && ref.id instanceof String) {
 }
 return inv
 }
-List rtSlots(Map doc) {
+List rtSlots(Map doc) { return rtSlotsOf(doc, true, true) }
+List rtSlotsOf(Map doc, boolean triggers, boolean waits) {
 Set out = [] as Set
 Map refs = (doc.refs ?: [:])
 Closure idOf = { Object key -> ((Map) refs.get(key))?.id as String }
+if (triggers) rtTriggerSlots(doc, idOf, out)
+if (doc.requiredExpression instanceof Map) rtReqSlots((Map) doc.requiredExpression, idOf, out)
+rtWalkConditions(doc) { Map n -> if (n.type == 'timeSince') rtLeafSlots(n, idOf, out) }
+if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'ruleInvocation' }) out << [RT_LOCATION, RT_INVOKE_EVENT]
+out << [RT_LOCATION, RT_CONTROL_EVENT]
+boolean asks = ((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'rulePaused' && ((Map) it).disabled != true }
+if (!asks) rtWalkConditions(doc) { Map n -> if (n.type == 'rulePaused') asks = true }
+if (asks) out << [RT_LOCATION, RT_PAUSED_EVENT]
+if (!rtActsOnRmRules(doc).isEmpty()) out << [RT_LOCATION, RT_SWITCHED_EVENT]
+boolean waitsFor = false
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
+if (waitsFor) out << [RT_LOCATION, RT_RETURN_EVENT]
+if (waits) {
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+}
+return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
+}
+void rtTriggerSlots(Map doc, Closure idOf, Set out) {
 ((List) (doc.triggers ?: [])).each { Object t ->
 Map trig = t
 if (trig.disabled == true) return
@@ -5054,8 +5345,6 @@ String vid = idOf(k)
 if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIABLE_ATTRIBUTE]
 }
 }
-if (doc.cancelOnFalse == true && doc.requiredExpression instanceof Map) rtLeafSlots((Map) doc.requiredExpression, idOf, out)
-rtWalkConditions(doc) { Map n -> if (n.type == 'timeSince') rtLeafSlots(n, idOf, out) }
 ((List) (doc.triggers ?: [])).each { Object t ->
 if (t instanceof Map && ((Map) t).kind == 'duration') rtLeafSlots((Map) ((Map) t).predicate, idOf, out)
 }
@@ -5066,19 +5355,28 @@ Map trig = t
 if (trig.kind in ['hsmStatus', 'hsmAlert']) out << [RT_LOCATION, trig.kind as String]
 if (trig.kind == 'locationEvent') ((List) (trig.events ?: [])).each { out << [RT_LOCATION, it as String] }
 }
-if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'ruleInvocation' }) out << [RT_LOCATION, RT_INVOKE_EVENT]
-out << [RT_LOCATION, RT_CONTROL_EVENT]
-boolean asks = ((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'rulePaused' && ((Map) it).disabled != true }
-if (!asks) rtWalkConditions(doc) { Map n -> if (n.type == 'rulePaused') asks = true }
-if (asks) out << [RT_LOCATION, RT_PAUSED_EVENT]
-if (!rtActsOnRmRules(doc).isEmpty()) out << [RT_LOCATION, RT_SWITCHED_EVENT]
-boolean waits = false
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waits = true }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waits = true }
-if (waits) out << [RT_LOCATION, RT_RETURN_EVENT]
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
+}
+void rtReqSlots(Map node, Closure idOf, Set out) {
+if (node == null) return
+if (node.of instanceof List) { ((List) node.of).each { if (it instanceof Map) rtReqSlots((Map) it, idOf, out) }; return }
+if (node.of instanceof Map) { rtReqSlots((Map) node.of, idOf, out); return }
+if (node.type == 'mode') { out << [RT_LOCATION, 'mode']; return }
+if (node.type == 'rulePaused') { out << [RT_LOCATION, RT_PAUSED_EVENT]; return }
+if (node.type == 'timeSince' && node.attribute) { String d = idOf(node.ref); if (d != null) out << [d, node.attribute as String] }
+rtLeafSlots(node, idOf, out)
+Closure hubVars
+hubVars = { Object v ->
+if (v instanceof Map) {
+Map m = v
+if (m.ref != null) {
+String vid = idOf(m.ref)
+if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIABLE_ATTRIBUTE]
+else if (vid != null && m.attribute) out << [vid, m.attribute as String]
+}
+m.values().each { if (it instanceof Map) hubVars(it) }
+}
+}
+node.values().each { if (it instanceof Map) hubVars(it) }
 }
 void rtWaitSlots(Map a, Closure idOf, Set out) {
 if (a.type != 'wait') return
@@ -5293,9 +5591,13 @@ Object v = schemaHubValue(got[1] as String, got[0])
 return [value: v == null ? got[0] : v]
 }
 void rtVariableWrite(Map ctx, String id, Map cell) {
-if (!id.startsWith(HUB_VARIABLE_PREFIX)) { ((Map) ((Map) ctx.rt).vars).put(id, cell); return }
+if (!id.startsWith(HUB_VARIABLE_PREFIX)) {
+((Map) ((Map) ctx.rt).vars).put(id, cell)
+if (rtActiveDoc(ctx)?.requiredExpression != null) ctx.gateCheck = true
+return
+}
 String name = id.substring(HUB_VARIABLE_PREFIX.length())
-Map row = ((Map) (rtInventory(ctx)?.variables ?: [:])).get(id)
+Map row = rtHubVariableRow(ctx, id, name)
 if (row == null || row.writable == false) {
 rtNote(ctx, 'variableRefused', [variable: id, why: row == null ? 'no such hub variable' : 'not one rules may change'])
 throw new Exception("rules may not change the hub variable '${name}'")
@@ -5303,6 +5605,14 @@ throw new Exception("rules may not change the hub variable '${name}'")
 Object v = schemaHubValue(row.hubType as String, cell.value)
 if (v == null) throw new Exception("'${cell.value}' is not a value the hub variable '${name}' can hold")
 rtCall((Map) ctx.plat, 'setVariable', [name, v])
+}
+Map rtHubVariableRow(Map ctx, String id, String name) {
+Closure f = (Closure) ((Map) ctx.plat).get('variable')
+List writable = ((Map) ctx.rt).writableVariables
+if (f == null || ctx.inv != null || writable == null) return ((Map) (rtInventory(ctx)?.variables ?: [:])).get(id)
+List got = f(name)
+if (got == null) return null
+return [id: id, name: name, scope: 'hub', hubType: ((got[1] ?: 'string') as String).toLowerCase(), writable: writable.contains(name)]
 }
 Object rtRenameVariable(Map plat, String oldName, String newName) {
 return rtExecute(plat) { Map ctx ->
@@ -5350,8 +5660,137 @@ world: null, docs: [:], evidence: [:], vars: [:], deadlines: [:], subs: [], allo
 staged: null, committed: null, firstCommittedAt: null, totalRuns: 0L, runsObservedSince: null,
 discarded: null, activeHash: null, blocked: false, purposes: [:],
 devWithhold: 0, ledgerSummary: [total: 0, byState: [:], lastId: null],
-lastWatchdogAt: null, health: [:], lateSamples: [], bytes: 0,
-trace: [runs: [], rejections: [], notes: [], counters: [:], droppedRuns: 0, unmatched: [:], coveredFrom: null]]
+lastWatchdogAt: null, health: [:], lateSamples: [], bytes: 0, traceId: null, traceV: 0L]
+}
+Map rtNewTrace() {
+return [runs: [], rejections: [], notes: [], counters: [:], droppedRuns: 0, unmatched: [:], coveredFrom: null]
+}
+Object rtCopy(Object v) {
+if (v instanceof Map) {
+Map out = new LinkedHashMap()
+((Map) v).each { Object k, Object x -> out.put(k, rtCopy(x)) }
+return out
+}
+if (v instanceof Collection) {
+List out = new ArrayList(((Collection) v).size())
+((Collection) v).each { out.add(rtCopy(it)) }
+return out
+}
+return v
+}
+String rtTraceKey(Map plat) { return (rtCall(plat, 'selfId', null) ?: '') as String }
+void rtTraceAttach(Map ctx) {
+Map rt = ctx.rt
+Map plat = ctx.plat
+if (rt.trace instanceof Map) {
+if (rt.traceId == null) rt.traceId = UUID.randomUUID().toString()
+return
+}
+Object id = rt.traceId
+Map entry = id == null ? null : RT_TRACES.get(rtTraceKey(plat))
+if (entry != null && entry.id == id && entry.v == ((rt.traceV ?: 0L) as long)) { rt.trace = rtCopy(entry.t); return }
+Object saved = id == null ? null : rtCall(plat, 'loadTrace', null)
+if (saved instanceof Map && ((Map) saved).id == id && ((Map) saved).t instanceof Map) {
+Map t = rtCopy(((Map) saved).t)
+long now = rtCall(plat, 'now', null) as long
+if (t.coveredFrom == null || (t.coveredFrom as long) < now) t.coveredFrom = now
+if (t.unmatched == null) t.unmatched = [:]
+rt.trace = t
+ctx.traceRestored = ((Map) saved).at
+return
+}
+rt.trace = rtNewTrace()
+rt.traceId = UUID.randomUUID().toString()
+}
+void rtTraceRestoredNote(Map ctx) {
+if (ctx.traceRestored == null) return
+rtNote(ctx, 'traceRestored', [savedAt: ctx.traceRestored])
+ctx.remove('traceRestored')
+}
+Map rtTraceDue(Map ctx, boolean asleep) {
+Map rt = ctx.rt
+Map plat = ctx.plat
+rt.traceV = ((rt.traceV ?: 0L) as long) + 1L
+if (plat.get('saveTrace') == null) return null
+Object held = rtCall(plat, 'loadTrace', null)
+Map saved = held instanceof Map && ((Map) held).id == rt.traceId ? held : null
+long now = rtNow(ctx)
+boolean timeUp = saved == null || saved.at == null || now - (saved.at as long) >= RT_TRACE_SAVE_MS
+if (!timeUp && !asleep) return null
+Map compact = rtTraceCompact((Map) rt.trace)
+String h = Integer.toHexString(rtCanon(compact).hashCode())
+if (!timeUp && saved?.h == h) return null
+return [id: rt.traceId, v: rt.traceV, at: now, h: h, t: compact]
+}
+void rtTraceKeep(Map ctx, Map durable) {
+Map rt = ctx.rt
+Map plat = ctx.plat
+RT_TRACES.put(rtTraceKey(plat), [id: rt.traceId, v: rt.traceV, t: rt.trace])
+if (durable != null) rtCall(plat, 'saveTrace', durable)
+}
+Map rtTraceView(Map plat, Map rt) {
+if (rt == null) return rtNewTrace()
+if (rt.trace instanceof Map) return rtCopy(rt.trace)
+Map entry = rt.traceId == null ? null : RT_TRACES.get(rtTraceKey(plat))
+if (entry != null && entry.id == rt.traceId && entry.v == ((rt.traceV ?: 0L) as long)) return rtCopy(entry.t)
+Object saved = rt.traceId == null ? null : rtCall(plat, 'loadTrace', null)
+if (saved instanceof Map && ((Map) saved).id == rt.traceId && ((Map) saved).t instanceof Map) return rtCopy(((Map) saved).t)
+return rtNewTrace()
+}
+Map rtTraceCompact(Map trace) {
+Map t = rtCopy(trace ?: rtNewTrace())
+Map out = [runs: [], rejections: [], notes: [], counters: t.counters ?: [:], droppedRuns: (t.droppedRuns ?: 0) as int,
+unmatched: [:], coveredFrom: t.coveredFrom]
+if (t.asleep != null) out.asleep = t.asleep
+if (t.gated != null) out.gated = t.gated
+if (t.ls != null) out.ls = t.ls
+if (t.lr != null) out.lr = t.lr
+List runs = (t.runs ?: [])
+int cut = Math.max(0, runs.size() - RT_TRACE_SAVED_RUNS)
+runs.take(cut).each { rtLoseCoverage(out, it) }
+out.droppedRuns = (out.droppedRuns as int) + cut
+runs.drop(cut).each { Object ro ->
+Map r = ro
+List head = (r.head ?: [])
+List rest = new ArrayList(head.drop(RT_TRACE_SAVED_SIDE))
+rest.addAll((List) (r.tail ?: []))
+List tail = rest.size() > RT_TRACE_SAVED_SIDE ? rest.drop(rest.size() - RT_TRACE_SAVED_SIDE) : rest
+Map kept = new LinkedHashMap(r)
+kept.head = head.take(RT_TRACE_SAVED_SIDE)
+kept.tail = tail
+kept.dropped = ((r.dropped ?: 0) as int) + rest.size() - tail.size()
+((List) out.runs) << kept
+}
+['notes', 'rejections'].each { String k ->
+List ring = (t.get(k) ?: [])
+int drop = Math.max(0, ring.size() - RT_TRACE_SAVED_RING)
+ring.take(drop).each { rtLoseCoverage(out, it) }
+out.put(k, new ArrayList(ring.drop(drop)))
+}
+List un = ((Map) (t.unmatched ?: [:])).collect { k, v -> [k, v] }.sort { a, b -> ((((Map) a[1]).t ?: 0L) as long) <=> ((((Map) b[1]).t ?: 0L) as long) }
+int undrop = Math.max(0, un.size() - RT_TRACE_SAVED_SIDE)
+un.take(undrop).each { rtLoseCoverage(out, it[1]) }
+un.drop(undrop).each { ((Map) out.unmatched).put(it[0], it[1]) }
+int bytes = rtBytes(out)
+while (bytes > RT_TRACE_SAVED_BYTES) {
+String which = ((List) out.runs).size() > 1 ? 'runs' : !((List) out.notes).isEmpty() ? 'notes' :
+!((List) out.rejections).isEmpty() ? 'rejections' : null
+if (which == null) break
+Object gone = ((List) out.get(which)).remove(0)
+if (which == 'runs') out.droppedRuns = (out.droppedRuns as int) + 1
+rtLoseCoverage(out, gone)
+bytes = rtBytes(out)
+}
+if (bytes > RT_TRACE_SAVED_BYTES && ((List) out.runs).size() == 1) {
+Map r = ((List) out.runs)[0]
+List head = r.head
+List tail = r.tail
+int was = head.size() + tail.size()
+r.head = head.take(2)
+r.tail = tail.size() > 2 ? tail.drop(tail.size() - 2) : tail
+r.dropped = ((r.dropped ?: 0) as int) + was - ((List) r.head).size() - ((List) r.tail).size()
+}
+return out
 }
 Map rtEncodeWorld(Map w) {
 Map out = [:]
@@ -5451,6 +5890,7 @@ return w
 }
 Map rtEncode(Map ctx) {
 Map out = new LinkedHashMap((Map) ctx.rt)
+out.remove('trace')
 out.world = rtEncodeWorld((Map) ctx.w)
 return out
 }
@@ -5458,12 +5898,10 @@ Map rtBudgetOf(Map ctx) {
 Map rt = ctx.rt
 Map rest = rtEncode(ctx)
 Object docsV = rest.remove('docs')
-Object traceV = rest.remove('trace')
 int docsBytes = rtDocsBytes(rt, docsV)
-int traceBytes = rtBytes(traceV)
-int total = rtBytes(rest) + 'docs'.length() + 4 + docsBytes + 'trace'.length() + 4 + traceBytes
+int total = rtBytes(rest) + 'docs'.length() + 4 + docsBytes
 int docs = docsBytes + rtBytes(rest.staged ?: [:]) + rtBytes(rest.discarded ?: [:])
-return [total: total, docs: docs, working: total - docs, trace: traceBytes]
+return [total: total, docs: docs, working: total - docs, trace: rtBytes(rt.trace)]
 }
 int rtDocsBytes(Map rt, Object docsV) {
 if (!(docsV instanceof Map)) return rtBytes(docsV)
@@ -5559,6 +5997,17 @@ device : { Object dev ->
 Closure f = (Closure) plat.get('device')
 f == null || ctx.inv != null ? invDevice(rtInventory(ctx), dev as String) : f(dev)
 },
+attributes : { Object dev ->
+Closure f = (Closure) plat.get('attributes')
+if (f == null || ctx.inv != null) return (Set) invDevice(rtInventory(ctx), dev as String)?.attributes
+Object got = f(dev)
+return got == null ? null : (Set) got
+},
+deviceName : { Object dev ->
+Closure f = (Closure) plat.get('deviceName')
+if (f == null || ctx.inv != null) return invDevice(rtInventory(ctx), dev as String)?.name as String
+return f(dev) as String
+},
 validate : { Map doc -> rtHeldCheck(ctx, doc) },
 sun : { String date -> rtCall(plat, 'sun', date) },
 halted : { Object unused -> false },
@@ -5570,7 +6019,7 @@ readMode : { Object unused -> rtModeRead(ctx) },
 recordMode : { Object v -> rt.modeSeen = v },
 readVariable : { Object id -> rtVariableRead(ctx, id as String) },
 writeVariable: { Object id, Map cell -> rtVariableWrite(ctx, id as String, cell) },
-subscribe : { String ruleId, Map doc -> rtSubscribe(ctx, doc) },
+subscribe : { String ruleId, Map doc -> rtGatePrime(ctx, false); rtSubscribe(ctx, doc) },
 unsubscribe : { String ruleId -> rtUnsubscribe(ctx) },
 schedule : { Map timer -> rtArm(ctx, timer) },
 cancel : { Object token ->
@@ -5649,9 +6098,12 @@ Map rtBegin(Map plat) {
 Object loaded = rtCall(plat, 'loadState', null)
 Map rt = loaded instanceof Map ? loaded : rtNewState()
 Map ctx = [plat: plat, rt: rt, loose: [], started: [], execId: rtCall(plat, 'execId', null)]
+rtTraceAttach(ctx)
 ctx.w = rtDecodeWorld(rt, rt.world)
 ((Map) ctx.w).noRetry = true
+((Map) ctx.w).reqQuiet = true
 ((Map) ctx.w).port = rtPort(ctx)
+rtTraceRestoredNote(ctx)
 rtBoot(ctx)
 rtCodeCheck(ctx)
 rtSettleFences(ctx)
@@ -5662,20 +6114,25 @@ Map rt = ctx.rt
 if (rt.ruleId == null || rt.cb == RT_CHILD_BUILD.take(8)) return
 Map rec = rtRule(ctx)
 if (rec?.doc == null || rec.disabled == true || ((List) (rt.subs ?: [])).isEmpty()) { rt.cb = RT_CHILD_BUILD.take(8); return }
+rtGatePrime(ctx, true)
 rtResubscribeKeepingWatch(ctx, rec.doc)
 rtNote(ctx, 'codeUpdated', [build: RT_CHILD_BUILD])
 }
 void rtEnd(Map ctx) {
+rtGateSettle(ctx)
 boolean asleep = rtSettleSleep(ctx)
 rtFlushLoose(ctx)
 rtCompact(ctx)
-rtBudget(ctx)
+if (ctx.fresh != true) rtBudget(ctx)
 rtFlushLoose(ctx)
 rtSelfCheckWanted(ctx)
 if (ctx.timerJobsStale == true) rtTimerJobsExact(ctx)
 ((Map) ctx.rt).lightMark = rtLight(ctx).mark
+Map durable = rtTraceDue(ctx, asleep)
 rtCall((Map) ctx.plat, 'saveState', rtEncode(ctx))
+rtTraceKeep(ctx, durable)
 rtCall((Map) ctx.plat, 'idle', asleep)
+if (((Map) ctx.plat).get('quiet') != null) rtCall((Map) ctx.plat, 'quiet', rtQuietWanted(ctx, asleep))
 }
 void rtSelfCheckWanted(Map ctx) {
 Map plat = ctx.plat
@@ -5774,6 +6231,7 @@ rtEnsureSchedules(ctx)
 rtNote(ctx, 'awake', [paused: rec?.paused == true, disabled: rec?.disabled == true])
 }
 List rtWantSlots(Map rt, Map doc) {
+if (rt?.asleep != true && rtGated(rt)) return rtSlotsOf(doc, false, ((Map) rt.req).l == true)
 List all = rtSlots(doc)
 if (rt?.asleep != true) return all
 Map once = rt.once instanceof Map ? rt.once : null
@@ -5786,6 +6244,101 @@ if (once == null) return keep
 Set out = new LinkedHashSet(keep)
 out.addAll((List) once.slots)
 return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
+}
+boolean rtGated(Map rt) { return rt?.req instanceof Map && ((Map) rt.req).f == true }
+void rtGateSettle(Map ctx) {
+Map rt = ctx.rt
+Map plat = ctx.plat
+Map rec = rtRule(ctx)
+Map doc = rec?.doc
+Map had = ctx.containsKey('gateHad') ? ctx.gateHad : (rt.req instanceof Map ? rt.req : null)
+if (doc?.requiredExpression == null || rec.paused == true || rec.disabled == true) {
+if (had == null && rt.req == null) return
+rt.remove('req')
+((Map) rt.trace)?.remove('gated')
+if (had?.at != null) rtCall(plat, 'gateAt', null)
+if (had?.f == true && doc != null && rec.disabled != true && rt.asleep != true) {
+if (rtWantSlots(rt, doc) != (rt.subs ?: [])) rtResubscribeKeepingWatch(ctx, doc)
+rtEnsureSchedules(ctx)
+}
+return
+}
+Map w = ctx.w
+Map cur = rt.req instanceof Map ? rt.req : null
+boolean due = ctx.gateCheck == true || cur == null || cur.e != (rec.epoch as int) || (cur.at != null && rtNow(ctx) >= (cur.at as long))
+if (!due && !ctx.containsKey('gateHad')) {
+if (cur.f == true && (cur.l == true) != rtGateLive(ctx, rec)) {
+if (cur.l == true) cur.remove('l') else cur.l = true
+if (rt.asleep != true && rtWantSlots(rt, doc) != (rt.subs ?: [])) rtResubscribeKeepingWatch(ctx, doc)
+}
+return
+}
+if (due) rtGateEval(ctx)
+Map req = rt.req
+boolean isFalse = req.f == true
+if (isFalse && doc.cancelOnFalse == true && coreRequiredLapsed(w, rec)) { if (!rtGateLive(ctx, rec)) req.remove('l') }
+boolean was = had?.f == true
+if (req.at != had?.at || ctx.gateRearm == true) rtCall(plat, 'gateAt', req.at)
+if (was != isFalse) {
+if (isFalse) ((Map) rt.trace).gated = [t: rtNow(ctx), why: 'requiredExpression'] else ((Map) rt.trace).remove('gated')
+rtNote(ctx, isFalse ? 'gated' : 'ungated', [epoch: rec.epoch])
+}
+if (rt.asleep == true) return
+if (rtWantSlots(rt, doc) != (rt.subs ?: [])) rtResubscribeKeepingWatch(ctx, doc)
+if (isFalse) {
+((Map) rt.deadlines).values().findAll { Object r -> ((Map) r).kind == 'schedule' && ((Map) r).firedAt == null }
+.collect { ((Map) it).token as String }.each { String tk -> rtDropRow(ctx, tk) }
+if (!was && ((Map) (rec.durations ?: [:])).values().any { it instanceof Map }) coreDropDurations(w)
+} else if (was) {
+rtEnsureSchedules(ctx, rtGateFloor(ctx))
+}
+}
+Long rtGateFloor(Map ctx) {
+Map had = ctx.containsKey('gateHad') ? ctx.gateHad : null
+if (had?.f != true || rtGated((Map) ctx.rt)) return null
+long now = rtNow(ctx)
+Long b = had.at as Long
+return b != null && b <= now ? Math.max(b - 1000L, now - RT_RECOVERY_MS) : null
+}
+void rtGateEval(Map ctx) {
+Map rt = ctx.rt
+Map rec = rtRule(ctx)
+if (!ctx.containsKey('gateHad')) ctx.gateHad = rt.req instanceof Map ? new LinkedHashMap((Map) rt.req) : null
+Map w = ctx.w
+boolean isFalse = coreRequired(w, rec, null) != LOGIC_TRUE
+Long at = coreRequiredNextChange(w, rec)
+Map req = [e: rec.epoch as int]
+if (isFalse) req.f = true
+if (isFalse && rtGateLive(ctx, rec)) req.l = true
+if (at != null) req.at = at
+rt.req = req
+}
+void rtGatePrime(Map ctx, boolean force) {
+Map rec = rtRule(ctx)
+Map doc = rec?.doc
+if (doc?.requiredExpression == null || rec.paused == true || rec.disabled == true) return
+Map cur = ((Map) ctx.rt).req instanceof Map ? ((Map) ctx.rt).req : null
+if (force || cur == null || cur.e != (rec.epoch as int)) rtGateEval(ctx)
+}
+boolean rtGateLive(Map ctx, Map rec) {
+return ((Map) ((Map) ctx.w).runs).values().any { Object r -> ((Map) r).rule == rec.id && !(((Map) r).status in RT_TERMINAL_RUN) }
+}
+Object rtOnGate(Map plat) {
+return rtExecute(plat) { Map ctx -> ctx.gateCheck = true; return null }
+}
+void rtGateWatch(Map ctx, List events) {
+Map doc = rtRule(ctx)?.doc
+if (!(doc?.requiredExpression instanceof Map)) return
+Map refs = (doc.refs ?: [:])
+Set ins = [] as Set
+rtReqSlots((Map) doc.requiredExpression, { Object key -> ((Map) refs.get(key))?.id as String }, ins)
+if (events.any { Object eo ->
+Map e = eo
+e.kind == 'mode' ? ins.contains([RT_LOCATION, 'mode']) :
+(ins.contains([e.device as String, e.attribute as String]) ||
+((e.device as String)?.startsWith(RULE_STATE_PREFIX) && ins.contains([RT_LOCATION, RT_PAUSED_EVENT])) ||
+(e.device == LOCATION_DEVICE && ins.contains([RT_LOCATION, e.attribute as String])))
+}) ctx.gateCheck = true
 }
 Object rtExecute(Map plat, Closure work) {
 Map ctx = rtBegin(plat)
@@ -5801,6 +6354,7 @@ int rtEpoch(Map ctx) {
 Map rec = rtRule(ctx)
 return rec == null ? 0 : (rec.epoch as int)
 }
+Map rtActiveDoc(Map ctx) { return rtRule(ctx)?.doc }
 void rtBoot(Map ctx) {
 Map rt = ctx.rt
 long now = rtNow(ctx)
@@ -5833,6 +6387,9 @@ rt.bootAt = bootAt
 rt.remove('selfCheckAt')
 rtNote(ctx, 'restarted', [restartEpoch: rt.restartEpoch, bootAt: bootAt])
 coreDropDurations(w)
+ctx.gateCheck = true
+ctx.gateRearm = true
+rtGatePrime(ctx, true)
 Map rec = rtRule(ctx)
 if (rec != null && !rec.disabled) rtSubscribe(ctx, rec.doc)
 long now = rtNow(ctx)
@@ -5849,16 +6406,17 @@ if ((row.dueAt as long) <= now && ((Map) rt.deadlines).get(row.token) != null &&
 rtFireRow(ctx, row, 'restart')
 }
 }
-rtEnsureSchedules(ctx)
+rtEnsureSchedules(ctx, rtGateFloor(ctx))
 }
-void rtEnsureSchedules(Map ctx) {
+void rtEnsureSchedules(Map ctx, Long floor = null) {
 Map rec = rtRule(ctx)
 if (rec == null || rec.disabled || rec.doc == null) return
 Map rt = ctx.rt
-if (rt.asleep == true) return
+if (rt.asleep == true || rtGated(rt)) return
 Map w = ctx.w
+long from = floor != null ? (floor as long) : rtNow(ctx)
 rtUnarmedSchedules((Map) rec.doc, rt.deadlines, rec.epoch as int).each { int ti ->
-coreArmNextOccurrence(w, rec, ti, coreLocal(w, rtNow(ctx)).toLocalDateTime())
+coreArmNextOccurrence(w, rec, ti, coreLocal(w, from).toLocalDateTime(), floor)
 }
 }
 List rtUnarmedSchedules(Map doc, Map deadlines, int epoch) {
@@ -5919,11 +6477,20 @@ d.put(attr, cell)
 void rtSubscribe(Map ctx, Map doc) {
 Map rt = ctx.rt
 Map plat = ctx.plat
-rtCall(plat, 'unlistenAll', null)
-rtCall(plat, 'useVariables', rtHubVariableNames(doc))
+List names = rtHubVariableNames(doc)
 List slots = rtWantSlots(rt, doc)
-Closure sub = (Closure) plat.listen
-slots.each { Object s -> sub(((List) s)[0], ((List) s)[1]) }
+String key = groovy.json.JsonOutput.toJson([slots, names])
+if (ctx.subsKey == key) return
+boolean held = ctx.inCommit == true && !((List) (rt.subs ?: [])).isEmpty() && rt.cb == RT_CHILD_BUILD.take(8) && rt.subVars instanceof List &&
+rt.subVars == names && ((List) rt.subs) == slots
+if (!held) {
+if (ctx.fresh != true || ctx.subsKey != null) rtCall(plat, 'unlistenAll', null)
+if (!(ctx.fresh == true && names.isEmpty())) rtCall(plat, 'useVariables', names)
+}
+ctx.subsKey = key
+rt.subVars = names
+Closure sub = held ? null : (Closure) plat.listen
+if (sub != null) slots.each { Object s -> sub(((List) s)[0], ((List) s)[1]) }
 rt.subs = slots
 rt.cb = RT_CHILD_BUILD.take(8)
 rt.modeSeen = rtModeSubscribed(rt) ? rtCall(plat, 'mode', null) : null
@@ -5940,11 +6507,14 @@ if (have == null || (hub.ts as long) > (have.ts as long)) rtRecord(ctx, dev, att
 void rtUnsubscribe(Map ctx) {
 rtCall((Map) ctx.plat, 'unlistenAll', null)
 rtCall((Map) ctx.plat, 'useVariables', [])
+ctx.remove('subsKey')
+((Map) ctx.rt).remove('subVars')
 ((Map) ctx.rt).subs = []
 ((Map) ctx.rt).modeSeen = null
 }
 void rtArm(Map ctx, Map timer) {
 Map rt = ctx.rt
+if (timer.kind == 'schedule' && rt.asleep != true && rtGated(rt) && (((Map) rt.req).e as Integer) == (timer.epoch as Integer)) return
 String token = (timer.kind == 'schedule' ? "s${timer.epoch}.${timer.trigger}.${timer.at}" : (timer.token ?: "v${timer.intent}")) as String
 if (timer.kind == 'freshness') token = "${token}${RT_FRESH_SUFFIX}".toString()
 long now = rtNow(ctx)
@@ -5952,7 +6522,8 @@ Map row = [token: token, kind: timer.kind, run: timer.run, epoch: timer.epoch, d
 armedAt: now, firedAt: null, restartEpoch: rt.restartEpoch, timer: timer]
 ((Map) rt.deadlines).put(token, row)
 if (rtWithhold(ctx, row)) return
-rtCall((Map) ctx.plat, 'timerAt', [timer.at as long, 'haiTimer', [token: token]])
+long wake = timer.kind == 'schedule' ? Math.max(timer.at as long, now + 1000L) : (timer.at as long)
+rtCall((Map) ctx.plat, 'timerAt', [wake, 'haiTimer', [token: token]])
 }
 boolean rtWithhold(Map ctx, Map row) {
 Map rt = ctx.rt
@@ -6094,7 +6665,8 @@ if (upMs + RT_BOOT_TOLERANCE_MS < now - (rt.lastNow as long)) return null
 Map deadlines = (rt.deadlines ?: [:])
 if (deadlines.values().any { Object r -> ((Map) r).firedAt == null && ((((Map) r).dueAt as long) < now - RT_GRACE_MS) }) return null
 Map doc = ((Map) (rt.docs ?: [:])).get(rec.epoch.toString())
-if (doc == null || (rt.asleep != true && !rtUnarmedSchedules(doc, deadlines, rec.epoch as int).isEmpty())) return null
+if (doc == null || (rt.asleep != true && !rtGated(rt) && !rtUnarmedSchedules(doc, deadlines, rec.epoch as int).isEmpty())) return null
+if (rt.req instanceof Map && ((Map) rt.req).at != null && now >= (((Map) rt.req).at as long) + RT_GRACE_MS) return null
 int epoch = rec.epoch as int
 return [fired: [], rows: deadlines.size(), blocked: rt.blocked, health: new LinkedHashMap((Map) (rt.health ?: [:])),
 epoch: epoch, ruleHash: rt.activeHash, childNow: now, lateSamples: [], quiet: true,
@@ -6105,6 +6677,8 @@ String rtWatchKey(Map rt) {
 String subs = ((List) (rt.subs ?: [])).collect { ((List) it).join('|') }.join(',')
 return "${RT_CHILD_BUILD}|${rt.activeHash}|${Integer.toHexString(subs.hashCode())}".toString()
 }
+@Field static final List RT_LIGHT_NOTES = ['committed', 'paused', 'resumed', 'disabled', 'enabled', 'timerRecoveryExceeded']
+@Field static final List RT_LIGHT_ROUTINE = ['notAdmitted', 'gateFalse', 'ignored', 'queued', 'duplicate']
 Map rtLight(Map ctx) {
 Map rt = ctx.rt
 Map rec = rtRule(ctx)
@@ -6113,9 +6687,16 @@ Map t = (rt.trace ?: [:])
 Closure last = { Object l -> l instanceof List && !((List) l).isEmpty() ? (((Map) ((List) l)[-1]).t ?: ((Map) ((List) l)[-1]).at) : null }
 List runs = (t.runs ?: [])
 Object lastRun = runs.isEmpty() ? null : [((Map) runs[-1]).id, ((List) (((Map) runs[-1]).tail ?: [])).size()]
+Map ledger = (w.ledger ?: [:])
+String intents = ledger.values().collect { Object i -> i instanceof Map ? ((Map) i).state : null }.join(',')
+List shown = ((List) (t.notes ?: [])).findAll { Object n -> n instanceof Map && RT_LIGHT_NOTES.contains(((Map) n).w) }
+List refused = ((List) (t.rejections ?: [])).findAll { Object r -> r instanceof Map && !RT_LIGHT_ROUTINE.contains(((Map) r).what) }
+Object sh = last(shown), rf = last(refused)
+if (sh != null) { if (t.ls != sh) t.ls = sh } else sh = t.ls
+if (rf != null) { if (t.lr != rf) t.lr = rf } else rf = t.lr
 String mark = [rtEpoch(ctx), rec?.paused ?: false, rec?.disabled ?: false, rt.staged == null ? null : ((Map) rt.staged).claimId,
-w.seq, w.nextRun, w.nextToken, lastRun, last(t.rejections), last(t.notes), t.unmatched,
-((Map) w.ledger ?: [:]).size(), rt.blocked].toString()
+w.nextRun, lastRun, rf, sh, ledger.size(), intents, rt.blocked].toString()
+mark = Integer.toHexString(mark.hashCode())
 return [ruleId: rt.ruleId, epoch: rtEpoch(ctx), ruleHash: rt.activeHash, paused: rec?.paused ?: false,
 disabled: rec?.disabled ?: false, staged: rt.staged != null, mark: mark]
 }
@@ -6202,6 +6783,7 @@ rtNote(ctx, 'notAuthorised', [intent: effect.intent, run: effect.run, device: de
 return [code: 'DISPATCH_NOT_AUTHORISED', outcome: CONF_NOT_SENT, reason: "${dev} is not on the runtime allow-list".toString()]
 }
 rtHook(ctx, 'beforeFence')
+long t0 = new Date().getTime()
 Map fences = new LinkedHashMap(rtFencesOf(ctx))
 fences.put(key, [at: now, exec: ctx.execId, run: effect.run, intent: intent == null ? null : new LinkedHashMap(intent)])
 Set fenced = (Set) (ctx.fencedRuns instanceof Set ? ctx.fencedRuns : (ctx.fencedRuns = [] as Set))
@@ -6214,6 +6796,7 @@ rtCall(plat, 'atomicPut', [RT_FENCE_KEY, fences])
 fenced << runKey
 }
 ctx.fences = fences
+long t1 = new Date().getTime()
 rtHook(ctx, 'afterFence')
 Map pre = (ctx.preSend ?: (ctx.preSend = [:]))
 ((List) (intent?.targets ?: [])).each { Object to ->
@@ -6221,11 +6804,13 @@ String a = ((Map) to).attribute as String
 Map d = (pre.get(dev) ?: [:])
 if (a != null && !d.containsKey(a)) { d.put(a, rtHubCell(ctx, dev, a)); pre.put(dev, d) }
 }
+long t2 = new Date().getTime()
 try {
 rtCall(plat, 'command', [dev, effect.command, effect.args ?: []])
 } catch (Exception e) {
 return [code: 'DISPATCH_THREW', outcome: CONF_UNKNOWN, reason: "the driver call failed: ${e.message}".toString()]
 }
+ctx.sendMs = [t1 - t0, t2 - t1, new Date().getTime() - t2]
 rtHook(ctx, 'afterDriver')
 return null
 }
@@ -6251,9 +6836,95 @@ d."${cmd}"(*a)
 }
 Object rtOnEvents(Map plat, List events) {
 return rtExecute(plat) { Map ctx ->
+rtGateWatch(ctx, events)
 events.each { Object e -> rtAdmitOne(ctx, e) }
 return null
 }
+}
+Map rtQuietWanted(Map ctx, boolean asleep) {
+if (asleep) return null
+Map rt = ctx.rt
+Map w = ctx.w
+Map rec = rtRule(ctx)
+if (rec == null || rec.doc == null || rec.paused == true || rec.disabled == true) return null
+if (rt.blocked == true || rt.staged != null || rt.asleep == true || rt.once != null) return null
+if (((Map) w.rules).size() != 1 || !((List) (rec.queue ?: [])).isEmpty() || !((Map) w.runs).isEmpty()) return null
+if (((Map) (rec.durations ?: [:])).values().any { it instanceof Map }) return null
+if (((Map) rt.deadlines).values().any { Object r -> ((Map) r).firedAt == null && ((Map) r).kind != 'schedule' }) return null
+if (((rt.working ?: RT_WORKING_BYTES) as int) + RT_MIN_RUN_BYTES > RT_WORKING_BYTES) return null
+Map fences = rtFencesOf(ctx)
+if (!fences.isEmpty()) {
+Map ledger = w.ledger
+Map byKey = [:]
+ledger.values().each { Object io -> String k = coreStepKey((Map) io); if (k != null) byKey.put(k, io) }
+boolean settled = fences.keySet().every { Object k ->
+Map i = (byKey.get(k as String) ?: ledger.get(k))
+i != null && i.state != CONF_REQUESTED
+}
+if (!settled) return null
+}
+Map slots = rtQuietSlots(rtTraceKey((Map) ctx.plat), rt.activeHash as String, rec.doc, (rt.subs ?: []))
+return slots.isEmpty() ? null : [b: RT_CHILD_BUILD.take(8), s: slots]
+}
+Map rtQuietSlots(String appKey, String docHash, Map doc, List subs) {
+String key = "${docHash}|${subs.collect { ((List) it).join('|') }.join(',')}".toString()
+Map held = RT_QUIET_SLOTS.get(appKey)
+if (held != null && held.k == key) return held.s
+Map out = [:]
+List triggers = ((List) (doc.triggers ?: [])).findAll { it instanceof Map }
+if (!triggers.any { ((Map) it).kind == 'duration' }) {
+Map refs = (doc.refs ?: [:])
+Map body = new LinkedHashMap(doc)
+body.remove('refs')
+subs.each { Object so ->
+String dev = ((List) so)[0] as String
+String attr = ((List) so)[1] as String
+if (!dev.startsWith('dev:') || attr in RT_BUTTON_EVENTS) return
+Set keys = refs.findAll { k, r -> r instanceof Map && ((Map) r).id == dev }.keySet().collect { it as String } as Set
+if (keys.isEmpty()) return
+List mine = triggers.findAll { keys.contains(((Map) it).ref as String) }
+if (mine.isEmpty()) return
+boolean plain = mine.every { Object to ->
+Map t = to
+t.kind == 'deviceAttribute' && t.attribute == attr && t.discipline == 'event' && t.op == null &&
+t.containsKey('value') && t.value instanceof String && (t.eventType == null || t.eventType instanceof String)
+}
+if (!plain || rtQuietNamed(body, keys, dev) != mine.size()) return
+out.put("${dev}|${attr}".toString(), mine.findAll { ((Map) it).disabled != true }.collect { [((Map) it).value, ((Map) it).eventType] })
+}
+}
+RT_QUIET_SLOTS.put(appKey, [k: key, s: out])
+return out
+}
+int rtQuietNamed(Object v, Set keys, String dev) {
+if (v instanceof Map) { int n = 0; ((Map) v).values().each { n += rtQuietNamed(it, keys, dev) }; return n }
+if (v instanceof Collection) { int n = 0; ((Collection) v).each { n += rtQuietNamed(it, keys, dev) }; return n }
+return v instanceof String && (keys.contains(v) || v == dev) ? 1 : 0
+}
+boolean rtQuietEvent(Object quiet, List events, Object appId, long now) {
+if (!(quiet instanceof Map) || events == null || events.size() != 1) return false
+Map q = quiet
+if (q.b != RT_CHILD_BUILD.take(8) || !(q.s instanceof Map)) return false
+Map e = events[0]
+if (e.kind != 'attribute' || !(e.value instanceof String)) return false
+Object pairs = ((Map) q.s).get("${e.device}|${e.attribute}".toString())
+if (!(pairs instanceof List)) return false
+for (Object po : pairs) {
+List p = po
+if (p[0] == e.value && (p[1] == null || p[1] == e.eventType)) return false
+}
+Map entry = RT_TRACES.get((appId ?: '') as String)
+Map t = entry == null ? null : entry.t
+if (t != null) {
+Map counters = (t.counters ?: (t.counters = [:]))
+counters.put('accepted', ((counters.get('accepted') ?: 0) as int) + 1)
+Map un = (t.unmatched ?: (t.unmatched = [:]))
+String key = "${e.device}/${e.attribute}".toString()
+Map row = un.get(key)
+un.put(key, [value: e.value, t: now, n: ((row?.n ?: 0) as int) + 1, since: row?.since ?: now])
+if (t.coveredFrom == null) t.coveredFrom = now
+}
+return true
 }
 void rtAdmitOne(Map ctx, Map event) {
 Map rt = ctx.rt
@@ -6268,16 +6939,13 @@ return
 }
 if (((rt.working ?: 0) as int) + RT_MIN_RUN_BYTES > RT_WORKING_BYTES &&
 ((Map) rtBudgetOf(ctx)).working + RT_MIN_RUN_BYTES > RT_WORKING_BYTES) {
-rtTrimTrace(rt, RT_STATE_BYTES - RT_MIN_RUN_BYTES, ctx)
-if (((Map) rtBudgetOf(ctx)).working + RT_MIN_RUN_BYTES > RT_WORKING_BYTES) {
 rtReject(ctx, [what: 'STATE_BUDGET', device: event.device])
 return
-}
 }
 coreInject(w, event)
 }
 Map rtStage(Map plat, Map doc, String ruleHash, String challengeId, String claimId, int baseEpoch, long expiresAt,
-Object startStopped = false) {
+Object startStopped = false, boolean commitNow = false) {
 String arrive = startStopped instanceof String && startStopped in ['running', 'paused', 'stopped'] ? (String) startStopped : null
 return rtExecute(plat) { Map ctx ->
 Map rt = ctx.rt
@@ -6286,14 +6954,17 @@ try { h = jsonHash(doc, SCHEMA_DEFAULTS) } catch (Exception e) { h = null }
 if (h != ruleHash) return [ok: false, code: 'STAGE_HASH_MISMATCH']
 if (rt.ruleId != null && rt.ruleId != doc.id) return [ok: false, code: 'STAGE_WRONG_RULE']
 if (rtEpoch(ctx) != baseEpoch) return [ok: false, code: 'STAGE_EPOCH_MOVED', epoch: rtEpoch(ctx)]
+if (commitNow && rt.ruleId == null && ((Map) (rt.docs ?: [:])).isEmpty() && ((List) (rt.subs ?: [])).isEmpty() && rt.committed == null) ctx.fresh = true
 Map old = rt.staged
 if (old != null && old.claimId != claimId) rtDiscardStaged(ctx, 'replaced by a newer staging')
 rt.ruleId = doc.id
 rt.staged = [doc: doc, ruleHash: ruleHash, challengeId: challengeId, claimId: claimId,
 baseEpoch: baseEpoch, expiresAt: expiresAt, stagedAt: rtNow(ctx), startStopped: startStopped == true, arrive: arrive,
-commit: [handler: 'haiCommit', armedAt: rtNow(ctx), dueAt: rtNow(ctx) + RT_CONTINUE_MS,
+commit: commitNow ? [handler: 'haiStage', armedAt: rtNow(ctx), dueAt: rtNow(ctx), delayMs: 0L, observedAt: null, attempts: 0]
+: [handler: 'haiCommit', armedAt: rtNow(ctx), dueAt: rtNow(ctx) + RT_CONTINUE_MS,
 delayMs: RT_COMMIT_DELAY_MS, observedAt: null, attempts: 0]]
 rtNote(ctx, 'staged', [claim: claimId, baseEpoch: baseEpoch])
+if (commitNow) return [ok: true, epoch: baseEpoch, commit: rtCommitIn(ctx, claimId, true)]
 rtCall(plat, 'timerIn', [RT_COMMIT_DELAY_MS, 'haiCommit', [claimId: claimId]])
 return [ok: true, epoch: baseEpoch]
 }
@@ -6325,7 +6996,9 @@ try { rtCall(plat, 'announceCommitted', notice) } catch (Exception e) { rtCall(p
 return out
 }
 Object rtCommitExecute(Map plat, String claimId) {
-return rtExecute(plat) { Map ctx ->
+return rtExecute(plat) { Map ctx -> rtCommitIn(ctx, claimId, false) }
+}
+Map rtCommitIn(Map ctx, String claimId, boolean hashChecked) {
 Map rt = ctx.rt
 Map s = rt.staged
 if (s instanceof Map && ((Map) s).commit instanceof Map) {
@@ -6338,8 +7011,8 @@ if (s == null || s.claimId != claimId) { rtNote(ctx, 'commitNotStaged', [claim: 
 if ((s.baseEpoch as int) != rtEpoch(ctx)) { rtDiscardStaged(ctx, 'the epoch moved'); return [ok: false, code: 'EPOCH_MOVED'] }
 if (rtNow(ctx) >= (s.expiresAt as long)) { rtDiscardStaged(ctx, 'the claim expired'); return [ok: false, code: 'CLAIM_EXPIRED'] }
 Map doc = s.doc
-String h = null
-try { h = jsonHash(doc, SCHEMA_DEFAULTS) } catch (Exception e) { h = null }
+String h = hashChecked ? (s.ruleHash as String) : null
+if (!hashChecked) { try { h = jsonHash(doc, SCHEMA_DEFAULTS) } catch (Exception e) { h = null } }
 if (h != s.ruleHash) { rtDiscardStaged(ctx, 'the staged document changed'); return [ok: false, code: 'STAGE_HASH_MISMATCH'] }
 String outside = rtDocDevices(doc).find { !rtMayUse(ctx, it) }
 if (outside != null) {
@@ -6349,7 +7022,9 @@ return [ok: false, code: 'RUNTIME_DEVICE_NOT_AUTHORISED']
 rtHook(ctx, 'beforePublish')
 Map w = ctx.w
 rt.docs.put((rtEpoch(ctx) + 1).toString(), doc)
+ctx.inCommit = true
 Map v = rtRule(ctx) == null ? coreLoad(w, doc) : coreActivate(w, doc)
+ctx.remove('inCommit')
 if (!vActivatable(v)) {
 rt.docs.remove((rtEpoch(ctx) + 1).toString())
 rtDiscardStaged(ctx, "invalid at commit: ${vBlocking(v).collect { it.code }}".toString())
@@ -6374,7 +7049,6 @@ return [ok: true, epoch: epoch,
 notice: [ruleId: rt.ruleId, claimId: s.claimId, challengeId: s.challengeId, epoch: epoch,
 ruleHash: s.ruleHash, at: ((Map) rt.committed).at, disabled: rtRule(ctx)?.disabled == true]]
 }
-}
 void rtArrive(Map ctx, String arrive, Object claimId) {
 Map rec = rtRule(ctx)
 if (rec == null) return
@@ -6392,8 +7066,9 @@ if (rec.disabled == true) coreEnable(w, id)
 rtNote(ctx, 'committedAs', [claim: claimId, lifecycle: arrive])
 }
 Map rtHeldCheck(Map ctx, Map doc) {
-Map devs = (rtInventory(ctx)?.devices ?: [:])
-String gone = rtDocDevices(doc).find { !devs.containsKey(it) }
+Closure one = (Closure) ((Map) ctx.plat).get('device')
+Map devs = one != null && ctx.inv == null ? null : (rtInventory(ctx)?.devices ?: [:])
+String gone = rtDocDevices(doc).find { devs == null ? one(it) == null : !devs.containsKey(it) }
 List found = gone == null ? [] : [[code: 'REF_MISSING', severity: SEV_BLOCK, path: 'refs', message: "device ${gone} is no longer on the hub".toString()]]
 return [findings: found, complete: true]
 }
@@ -6556,7 +7231,19 @@ Object epoch = rec?.epoch
 return [ruleId: rt.ruleId, epoch: epoch, ruleHash: rt.activeHash, mark: rt.lightMark,
 paused: rec?.paused ?: false, disabled: rec?.disabled ?: false,
 doc: epoch == null ? null : docs.get(epoch.toString()), docs: docs,
-trace: rt.trace, ledger: wenc.ledger]
+trace: rtTraceSeen(plat, rt), ledger: wenc.ledger]
+}
+Map rtTraceSeen(Map plat, Map rt) {
+Map view = rtTraceView(plat, rt)
+if (plat.get('saveTrace') == null || rt.traceId == null || rt.trace instanceof Map) return view
+Map entry = RT_TRACES.get(rtTraceKey(plat))
+Object held = rtCall(plat, 'loadTrace', null)
+long v = (rt.traceV ?: 0L) as long
+if (entry == null || entry.id != rt.traceId || entry.v != v) return view
+if (held instanceof Map && ((Map) held).id == rt.traceId && ((Map) held).v == v) return view
+Map compact = rtTraceCompact(view)
+rtCall(plat, 'saveTrace', [id: rt.traceId, v: v, at: rtCall(plat, 'now', null), h: Integer.toHexString(rtCanon(compact).hashCode()), t: compact])
+return view
 }
 Map rtVarsView(Map plat) {
 Object loaded = rtCall(plat, 'loadState', null)
@@ -6725,6 +7412,7 @@ rt.runsObservedSince = rtNow(ctx)
 rt.totalRuns = ((rt.totalRuns as long) + 1L)
 }
 Map e = rtShrink(entry)
+if (entry.what == 'dispatched' && ctx.sendMs != null) e.ms = ctx.remove('sendMs')
 String run = entry.run as String
 if (run == null && entry.intent != null) run = ((Map) ((Map) ((Map) ctx.w).ledger).get(entry.intent))?.run as String
 if (run == null) { ((List) ctx.loose) << e; return }
@@ -6776,9 +7464,6 @@ rtCount(ctx, record.what as String)
 List ring = ((Map) rt.trace).rejections
 ring << ([t: rtNow(ctx)] + record)
 while (ring.size() > RT_REJECTIONS) rtLoseCoverage((Map) rt.trace, ring.remove(0))
-}
-void rtTrimTrace(Map rt, int limit, Map ctx) {
-rtDropTrace((Map) rt.trace, (rtBudgetOf(ctx).total as int), limit, true)
 }
 void rtCompact(Map ctx) {
 Map rt = ctx.rt
@@ -6891,12 +7576,8 @@ return
 }
 Map b = rtBudgetOf(ctx)
 int traceBytes = b.trace as int
-if (traceBytes > RT_TRACE_BYTES) {
-int cut = traceBytes - rtDropTrace(trace, traceBytes, RT_TRACE_BYTES, false)
-b = [total: (b.total as int) - cut, docs: b.docs, working: (b.working as int) - cut]
-}
+if (traceBytes > RT_TRACE_BYTES) rtDropTrace(trace, traceBytes, RT_TRACE_BYTES, false)
 if (b.working > RT_WORKING_BYTES || b.total > RT_STATE_BYTES) {
-rtTrimTrace(rt, RT_STATE_BYTES, ctx)
 rtCompact(ctx)
 b = rtBudgetOf(ctx)
 }
@@ -6905,10 +7586,7 @@ Map rec = rtRule(ctx)
 if (rec != null) ((List) rec.queue).clear()
 rt.blocked = true
 ((Map) rt.health).stateBudget = [at: rtNow(ctx), bytes: b.total, working: b.working, docs: b.docs]
-rtTrimTrace(rt, 0, ctx)
-b = rtBudgetOf(ctx)
-if (b.working > RT_WORKING_BYTES || b.total > RT_STATE_BYTES) ((Map) rt.health).stateBudgetUnfit = b.total
-else ((Map) rt.health).remove('stateBudgetUnfit')
+((Map) rt.health).stateBudgetUnfit = b.total
 } else if (rt.blocked && b.working + rtRunHeadroom() <= RT_WORKING_BYTES) {
 rt.blocked = false
 ((Map) rt.health).remove('stateBudget')

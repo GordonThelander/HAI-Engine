@@ -162,11 +162,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); display: grid; place-items: center; color: var(--accent-text); font-size: 12px; font-weight: 700; }
 .title-wrap { flex: 0 1 900px; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .title-input {
-  flex: 1 1 auto; min-width: 0;
+  flex: 1 1 auto; min-width: 0; display: block; resize: none; overflow: hidden; line-height: 1.3;
+  white-space: pre-wrap; overflow-wrap: break-word;
   font-size: 18px; font-weight: 650; letter-spacing: -0.01em;
   border: 1px solid transparent; background: transparent; border-radius: var(--radius-sm);
   padding: 5px 8px; min-height: 38px;
 }
+
+textarea.title-input { width: 100%; min-height: 38px; font-family: inherit; line-height: 1.3; resize: none;
+  border: 1px solid var(--border-strong); background-color: var(--surface); padding: 6px 9px; }
 .title-input:hover { border-color: var(--border); }
 .title-input:focus { border-color: var(--border-strong); background: var(--surface); }
 .title-input[aria-invalid="true"] { border-color: var(--block); background: var(--block-weak); }
@@ -975,7 +979,8 @@ a.btn { text-decoration: none; }
 .badge.off { background: var(--surface-2, #eee); color: var(--muted, #666); }
 
 
-.rule-read { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.rule-read { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; overflow: clip; }
+
 .read-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--border); }
 .read-top .toggle { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); cursor: pointer; margin-left: auto; }
 .read-top .toggle input { accent-color: var(--accent); margin: 0; }
@@ -1063,7 +1068,11 @@ a.btn { text-decoration: none; }
 .truth { font-size: 11.5px; font-weight: 650; padding: 1px 7px; border-radius: 999px; margin-left: 6px; white-space: nowrap; vertical-align: 1px; }
 .truth.t { background: var(--ok-weak); color: var(--ok); }
 .truth.f { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
-.hide-truth .truth, .hide-truth .cv { display: none; }
+.hide-truth .truth, .hide-truth .cv, .hide-truth .now-val { display: none; }
+.now-val { font-size: 12px; color: var(--muted); }
+
+.now-val > .nv { white-space: normal; overflow-wrap: break-word; }
+.now-val > .nv.keep { white-space: nowrap; }
 .line.skipped > .line-main, .branch.skipped { opacity: .55; }
 .viewbar { display: flex; align-items: flex-end; gap: 6px 14px; flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
 .viewbar .tabs { border-bottom: 0; margin-bottom: 0; }
@@ -1162,13 +1171,11 @@ body.form-open { overflow: hidden; }
 }
 
 @media (max-width: 640px) {
-  
-  body:has(.layout.fold-left) { padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
-  .layout.fold-left > .nav-expand { grid-auto-flow: column; gap: 2px; font-size: 13px; font-weight: 600; }
+  .layout.fold-left > .nav-expand { grid-auto-flow: column; gap: 4px; font-size: 14px; font-weight: 600; }
   .layout.fold-left > .nav-expand::after { content: 'Rules'; }
-  .layout.fold-left > .nav-expand { top: auto; bottom: 0; width: 84px; height: calc(56px + env(safe-area-inset-bottom, 0px));
-         padding-bottom: env(safe-area-inset-bottom, 0px); border: 0; border-top: 1px solid var(--border-strong);
-         border-right: 1px solid var(--border-strong); border-radius: 0; z-index: 41; }
+  .layout.fold-left > .nav-expand { position: static; grid-column: 1; order: 0; justify-self: start; top: auto; bottom: auto; z-index: auto;
+         width: auto; height: auto; min-height: 40px; padding: 0 14px 0 8px; border: 1px solid var(--accent); border-radius: var(--radius-sm);
+         background: var(--surface); color: var(--accent); }  
   
   .branch { margin-left: calc(0.8em + 1px); padding-left: calc(0.8em - 1px); }
   .line-main { grid-template-columns: 1.6em minmax(0, 1fr); gap: 5px; padding: 3px 2px; }
@@ -1186,6 +1193,36 @@ body.form-open { overflow: hidden; }
   .add { min-height: 44px; padding: 6px 12px; }
   .nav-item, .seg button { min-height: 44px; }
 }
+
+@media (max-width: 640px) {
+  
+  .btn, .btn.small, button.chip { min-height: 40px; }
+  .icon-btn { min-width: 40px; min-height: 40px; }
+  .values-toggle { min-height: 40px; }
+  .values-toggle input { width: 20px; height: 20px; }
+  
+  .actions-bar { gap: 6px; }
+  .actions-bar .btn { padding: 4px 10px; }
+  #btn-save, #btn-run, #btn-more { order: 10; flex: 1 1 auto; }
+  .actions-bar::after { content: ''; order: 20; flex: 0 0 100%; height: 0; }
+  #btn-undo, #btn-redo { order: 30; }
+  #btn-redo { margin-right: 0; }
+  .actions-bar .hist-btn { width: 40px; height: 40px; min-height: 40px; }
+  #hub-ctl:not([hidden]) { display: contents; }
+  #hub-ctl > * { order: 40; }
+  #btn-migration { order: 50; }
+  #btn-close-editor, #hub-ctl > .btn.danger, #hub-ctl > .chip.valid { display: none !important; }
+  
+  .vars-read { padding-left: 0; }
+  table.vars, table.vars tbody, table.vars tr, table.vars td { display: block; width: auto; }
+  table.vars tr.vars-head { display: none; }
+  table.vars tr { border-top: 1px solid var(--border); padding: 6px 0; }
+  table.vars td { border-top: 0; padding: 2px 0; display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 8px; align-items: center; overflow-wrap: anywhere; }
+  table.vars td::before { content: attr(data-label); color: var(--faint); font-size: 12px; }
+  table.vars td.vars-rm { display: flex; justify-content: flex-end; }
+  table.vars td.vars-rm::before { content: none; }
+  table.vars .var-input { max-width: none; min-height: 40px; font-size: 16px; }
+}
 </style>
 </head>
 <body>
@@ -1195,7 +1232,7 @@ body.form-open { overflow: hidden; }
       <div class="brand"><span class="brand-mark" aria-hidden="true">H</span><span class="brand-text">HAI rule editor</span><span id="app-version" class="app-version"></span></div>
       <div class="title-wrap">
         <label for="rule-name" class="sr-only">Rule name</label>
-        <input id="rule-name" class="title-input" type="text" autocomplete="off" spellcheck="false" data-fid="rule|name">
+        <textarea id="rule-name" class="title-input" rows="1" autocomplete="off" spellcheck="false" data-fid="rule|name"></textarea>
         <button id="spend-chip" class="chip plain spend-chip" type="button" hidden title="AI drafting spend this month. Click for the detail."></button>
         <span id="status-chip" class="chip plain" role="status">Not checked</span>
         
@@ -1270,7 +1307,7 @@ body.form-open { overflow: hidden; }
           <button class="tab" role="tab" id="tab-blocks" aria-controls="view-blocks" aria-selected="true" type="button">Rule</button>
           <button class="tab" role="tab" id="tab-doc" aria-controls="view-doc" aria-selected="false" tabindex="-1" type="button">Document</button>
         </div>
-        <label class="toggle values-toggle" for="values-toggle" title="Show whether each condition is true now, from the values the hub last reported"><input type="checkbox" id="values-toggle" checked> Show current values</label>
+        <label class="toggle values-toggle" for="values-toggle" title="Show whether each condition is true now, and what each line reads now (sun times, readings, variables, the mode), from the values the hub last reported. Off hides both."><input type="checkbox" id="values-toggle" checked> Show current values</label>
         <button type="button" class="btn small" id="btn-vals-refresh" title="Read the devices, variables and mode again from the hub, then check the rule again">Refresh</button>
       </div>
       <div id="where" class="where" hidden aria-live="polite"></div>
@@ -1338,7 +1375,7 @@ body.form-open { overflow: hidden; }
     </div>
   </div>
 </div>
-<div id="loading" class="fatal" role="status">Checking for a delete in progress…</div>
+<div id="loading" class="fatal" role="status">Loading the editor...</div>
 <div id="live" class="sr-only" aria-live="polite"></div>
 <script>
 function readyLight(l) {
@@ -1683,7 +1720,32 @@ function readyLight(l) {
       d.values[m.name] = v;
       d.changedAt = d.readAt;
     }
-    if (!same || !wasFresh) valuesChanged([ d.id ], old === undefined);
+    if (!isObj(d.reportedAt)) d.reportedAt = {};
+    d.reportedAt[m.name] = d.readAt;
+    if (!same || !wasFresh || sinceNames(d.id, m.name)) valuesChanged([ d.id ], old === undefined);
+  }
+  function sinceNames(id, attr) {
+    var hit = false;
+    (function walk(x, depth) {
+      if (hit || depth > 40 || !x || typeof x !== 'object') return;
+      if (Array.isArray(x)) {
+        x.forEach((function(v) {
+          walk(v, depth + 1);
+        }));
+        return;
+      }
+      if (x.type === 'timeSince' && (!x.attribute || x.attribute === attr)) {
+        var dv = keyDevice(x.ref);
+        if (dv && dv.id === id) {
+          hit = true;
+          return;
+        }
+      }
+      Object.keys(x).forEach((function(k) {
+        if (k !== 'refs') walk(x[k], depth + 1);
+      }));
+    })(doc, 0);
+    return hit;
   }
   var WATCH_GAP_MS = 5e3;
   var devAsked = {};
@@ -4429,7 +4491,7 @@ function readyLight(l) {
         });
         (doc.triggers || []).forEach((function(t, i) {
           var said = check && check.sentences && check.sentences['triggers.' + i];
-          var label = cap(said ? said.replace(/^Runs when /, '').replace(/\.$/, '') : triggerText(t));
+          var label = cap(said ? said.replace(/^Runs when /, '').replace(/\.$/, '').replace(/ \((?:now|next): [^()]*\)$/, '') : triggerText(t));
           ctl.appendChild(h('label', {
             class: 'chip-check'
           }, h('input', {
@@ -5614,6 +5676,7 @@ function readyLight(l) {
   }
   function plainArg(a) {
     if (a === null || typeof a !== 'object') return String(a);
+    if (!Array.isArray(a) && typeof a.ref === 'string') return 'the value of ' + (a.attribute ? 'the ' + attrWord(a.attribute) + ' of ' : '') + refName(a.ref);
     if (Array.isArray(a)) return a.map(plainArg).join(', ');
     if ('hue' in a || 'saturation' in a) return colourWords(a.hue, a.saturation, a.level);
     return Object.keys(a).map((function(k) {
@@ -6190,7 +6253,7 @@ function readyLight(l) {
     editCount += 1;
     setDirty(snap !== savedSnap);
     closePop(false);
-    if ($('rule-name') !== document.activeElement) $('rule-name').value = isObj(doc) && typeof doc.name === 'string' ? doc.name : '';
+    if ($('rule-name') !== document.activeElement) setNameField(isObj(doc) && typeof doc.name === 'string' ? doc.name : '');
     if (view === 'doc') writeDocText(); else renderBlocks();
     scheduleCheck();
     paintUndo();
@@ -6230,6 +6293,18 @@ function readyLight(l) {
   var pop = null;
   function isPhone() {
     return window.matchMedia('(max-width: 640px)').matches;
+  }
+  function fitNameField() {
+    var el = $('rule-name');
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = el.scrollHeight + el.offsetHeight - el.clientHeight + 'px';
+  }
+  function setNameField(v) {
+    var el = $('rule-name');
+    if (!el) return;
+    el.value = v;
+    fitNameField();
   }
   function cssEsc(s) {
     return window.CSS && CSS.escape ? CSS.escape(s) : String(s).replace(/"/g, '\\"');
@@ -8904,26 +8979,38 @@ function readyLight(l) {
     var tbl = h('table', {
       class: 'vars'
     });
-    tbl.appendChild(h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Where'), h('th', {}, 'Type'), h('th', {}, 'Starts at'), h('th', {}, 'Now'), h('th', {
+    tbl.appendChild(h('tr', {
+      class: 'vars-head'
+    }, h('th', {}, 'Name'), h('th', {}, 'Where'), h('th', {}, 'Type'), h('th', {}, 'Starts at'), h('th', {}, 'Now'), h('th', {
       class: 'sr-only'
     }, 'Remove')));
     rows.forEach((function(r) {
       var ref = refs[r.key];
       var own = ref && ref.scope === 'rule' && ref.id !== 'rv:privateBoolean' && ref.id !== 'rv:input';
-      tbl.appendChild(h('tr', {}, h('td', {}, own ? varField(ref, 'name', 'text', 'name') : r.name), h('td', {
-        class: 'muted'
+      tbl.appendChild(h('tr', {}, h('td', {
+        'data-label': 'Name'
+      }, own ? varField(ref, 'name', 'text', 'name') : r.name), h('td', {
+        class: 'muted',
+        'data-label': 'Where'
       }, r.scope + (r.writable ? '' : ', read only')), h('td', {
-        class: 'muted'
-      }, own ? varType(ref) : r.type), h('td', {}, own ? varField(ref, 'initial', {
+        class: 'muted',
+        'data-label': 'Type'
+      }, own ? varType(ref) : r.type), h('td', {
+        'data-label': 'Starts at'
+      }, own ? varField(ref, 'initial', {
         number: 'number',
         time: 'time',
         date: 'date',
         datetime: 'datetime-local'
       }[ref.type] || 'text', 'starting value') : r.scope === 'hub' ? h('span', {
         class: 'muted'
-      }, 'kept by the hub') : String(r.value === undefined ? '' : r.value)), h('td', {}, r.scope !== 'hub' ? ownNowCell(r, ref) : r.value === undefined || r.value === null || r.value === '' ? h('span', {
+      }, 'kept by the hub') : String(r.value === undefined ? '' : r.value)), h('td', {
+        'data-label': 'Now'
+      }, r.scope !== 'hub' ? ownNowCell(r, ref) : r.value === undefined || r.value === null || r.value === '' ? h('span', {
         class: 'muted'
-      }, S.runtime ? 'not set' : 'press Current values to read') : String(r.value)), h('td', {}, own ? iconBtn('remove', 'Remove ' + (ref.name || 'this variable'), (function() {
+      }, S.runtime ? 'not set' : 'press Current values to read') : String(r.value)), h('td', {
+        class: 'vars-rm'
+      }, own ? iconBtn('remove', 'Remove ' + (ref.name || 'this variable'), (function() {
         if (varInUse(r.key)) {
           toast('That variable is used in this rule. Remove the steps that use it first.', true);
           return;
@@ -9403,24 +9490,6 @@ function readyLight(l) {
     if (Array.isArray(v)) return v.join(' and ') + attrUnit(node.attribute);
     return String(v) + (typeof v === 'number' || /^-?\d+(\.\d+)?$/.test(String(v)) ? attrUnit(node.attribute) : '');
   }
-  function nowWords(node) {
-    var keys = deviceKeysOf(node);
-    if (!node.attribute || !keys.length) return '';
-    var vals = keys.map((function(k) {
-      var d = keyDevice(k);
-      return d ? devVal(d.id, node.attribute) : undefined;
-    }));
-    if (!isNumericAttr(node) || !vals.some((function(x) {
-      return x !== undefined && x !== null;
-    }))) return '';
-    var said = function(x) {
-      return x === undefined || x === null ? 'not read' : x + attrUnit(node.attribute);
-    };
-    if (keys.length === 1) return ' (now ' + said(vals[0]) + ')';
-    return ' (now ' + keys.map((function(k, i) {
-      return refName(k) + ' ' + said(vals[i]);
-    })).join(', ') + ')';
-  }
   function countLead(c) {
     var min = c.min, max = c.max;
     if (max === undefined || max === null) return 'at least ' + min + ' of these ' + (min === 1 ? 'is' : 'are') + ' true';
@@ -9468,7 +9537,12 @@ function readyLight(l) {
     if (c.type === 'not') return [ h('span', {
       class: 'kw'
     }, 'not ') ].concat([ '(' ]).concat(condWords(c.of, false)).concat([ ')' ]);
-    return phrase('condition', c).parts;
+    var parts = phrase('condition', c).parts;
+    if (c.type !== 'timeWindow') {
+      var nv = valueNow(c, nowNoteOf(c));
+      if (nv) parts = parts.concat([ nowSpan(nv) ]);
+    }
+    return parts;
   }
   var RM_GROUPING_NOTE = 'Rule Machine read this from the left, as shown in brackets. Most people would expect AND to come first; change it here if that is what you meant.';
   function condBlock(c, marked) {
@@ -9673,6 +9747,128 @@ function readyLight(l) {
     while (isGroupNode(c) && c.of.length === 1 && isGroupNode(c.of[0])) c = c.of[0];
     return isGroupNode(c) && c.of.length > 1 ? [ ' ', condBlock(c) ] : [ ' (' ].concat(condWords(c, false), [ ')' ]);
   }
+  function nowValueAt(path, node) {
+    var n = node === undefined ? nodeAt(doc, path) : node;
+    if (!path || !isObj(n) || nowIsCondition(path)) return null;
+    var notes = check && check.nowNotes;
+    var note = notes && notes[path] && (node === undefined || nowSame(path, node)) ? notes[path] : null;
+    var b = nowBoundOf(n);
+    if (b && n.kind === 'schedule') return null;
+    return valueNow(n, note);
+  }
+  function valueNow(node, hubNote) {
+    if (!isObj(node)) return null;
+    var reading = nowFresh().own.has(node) && (node.type === 'deviceAttribute' || node.kind === 'deviceAttribute' || node.kind === 'threshold') && !node.everyday && node.attribute && !eventAttr(node.attribute) && !isObj(node.value) ? liveReading(node) : null;
+    if (reading) return reading;
+    if (node.type === 'timeSince' && check && reportedSince(node, check.askedAt || check.checkedAt)) return 'now: just now';
+    if (!hubNote) return null;
+    if (check && devChangedSince(node, check.askedAt || check.checkedAt)) return null;
+    return hubNote;
+  }
+  function reportedSince(node, at) {
+    var d = keyDevice(node.ref);
+    var times = d && isObj(d.reportedAt) ? d.reportedAt : null;
+    if (!times) return false;
+    if (node.attribute) {
+      if (node.value !== undefined && String(devVal(d.id, node.attribute)) !== String(node.value)) return false;
+      return (times[node.attribute] || 0) > (at || 0);
+    }
+    return Object.keys(times).some((function(k) {
+      return times[k] > (at || 0);
+    }));
+  }
+  function liveReading(node) {
+    var keys = deviceKeysOf(node);
+    if (!keys.length) return null;
+    var vals = keys.map((function(k) {
+      var d = keyDevice(k);
+      return d ? devVal(d.id, node.attribute) : undefined;
+    }));
+    if (!vals.some((function(x) {
+      return x !== undefined && x !== null;
+    }))) return null;
+    var said = function(x) {
+      if (x === undefined || x === null) return 'not read';
+      return String(x) + (typeof x === 'number' || /^-?\d+(\.\d+)?$/.test(String(x)) ? attrUnit(node.attribute) : '');
+    };
+    if (keys.length === 1) return 'now: ' + said(vals[0]);
+    return 'now: ' + keys.map((function(k, i) {
+      return refName(k) + ' ' + said(vals[i]);
+    })).join(', ');
+  }
+  function nowSame(p, n) {
+    return check.sentRule === undefined || sameBlock(nodeAt(check.sentRule, p), n);
+  }
+  function canonJson(v) {
+    if (Array.isArray(v)) return '[' + v.map(canonJson).join(',') + ']';
+    if (isObj(v)) return '{' + Object.keys(v).sort().filter((function(k) {
+      return v[k] !== undefined;
+    })).map((function(k) {
+      return JSON.stringify(k) + ':' + canonJson(v[k]);
+    })).join(',') + '}';
+    return v === undefined ? 'null' : JSON.stringify(v);
+  }
+  function sameBlock(a, b) {
+    return a === b || canonJson(a) === canonJson(b);
+  }
+  function nowSpan(text) {
+    var v = '(' + text + ')';
+    return h('span', {
+      class: 'now-val',
+      title: 'What this reads now: from the hub\'s last Check, or a device\'s latest report'
+    }, ' ', h('span', {
+      class: 'nv' + (v.length <= 30 ? ' keep' : '')
+    }, v));
+  }
+  var nowByNode = null;
+  function nowIndex() {
+    var ix = {
+      notes: new Map,
+      bounds: new Map,
+      own: new WeakSet,
+      check: check,
+      doc: doc
+    };
+    (function walk(x, d) {
+      if (d > 40 || !x || typeof x !== 'object') return;
+      if (!Array.isArray(x)) ix.own.add(x);
+      (Array.isArray(x) ? x : Object.keys(x).filter((function(k) {
+        return k !== 'refs';
+      })).map((function(k) {
+        return x[k];
+      }))).forEach((function(v) {
+        walk(v, d + 1);
+      }));
+    })(doc, 0);
+    var put = function(src, into, conditionsOnly) {
+      Object.keys(src || {}).forEach((function(k) {
+        var n = nodeAt(doc, k);
+        if (!isObj(n) || !nowSame(k, n)) return;
+        if (conditionsOnly && !nowIsCondition(k)) return;
+        into.set(n, src[k]);
+      }));
+    };
+    if (check) {
+      put(check.nowNotes, ix.notes, true);
+      put(check.nowBounds, ix.bounds, false);
+    }
+    return ix;
+  }
+  function nowIsCondition(k) {
+    return /^(conditions|requiredExpression)(\.|$)/.test(k) || /\.(condition|predicate)(\.|$)/.test(k);
+  }
+  function nowFresh() {
+    if (!nowByNode || nowByNode.check !== check || nowByNode.doc !== doc) nowByNode = nowIndex();
+    return nowByNode;
+  }
+  function nowNoteOf(node) {
+    return isObj(node) ? nowFresh().notes.get(node) || null : null;
+  }
+  function nowBoundOf(node) {
+    var b = isObj(node) ? nowFresh().bounds.get(node) : null;
+    if (!isObj(b)) return null;
+    return check && devChangedSince(node, check.askedAt || check.checkedAt) ? null : b;
+  }
   function truthChip(v) {
     if (v !== true && v !== false) return null;
     var at = check && check.checkedAt ? new Date(check.checkedAt) : null;
@@ -9767,7 +9963,7 @@ function readyLight(l) {
   }
   function truthAt(path, c) {
     var t = check && check.truth ? check.truth[path] : undefined;
-    if (t !== undefined && check.sentRule !== undefined && JSON.stringify(nodeAt(check.sentRule, path)) !== JSON.stringify(c)) t = undefined;
+    if (t !== undefined && check.sentRule !== undefined && !sameBlock(nodeAt(check.sentRule, path), c)) t = undefined;
     if (t !== undefined && devChangedSince(c, check.askedAt || check.checkedAt)) {
       if ((c.type === 'all' || c.type === 'any' || c.type === 'xor' || c.type === 'count') && Array.isArray(c.of) && c.of.length) {
         return combine(c.type, c.of.map((function(x, i) {
@@ -9959,8 +10155,9 @@ function readyLight(l) {
     if (/^(setColor|toggleColor)$/.test(node.command || '') && v.length >= 2) return colourWords(v[0], v[1], v[2]);
     if (/^(deviceNotification|speak)$/.test(node.command || '')) return '"' + plainArg(v[0]) + '"';
     return v.map((function(a, i) {
-      if (a !== null && typeof a === 'object') return plainArg(a);
       var label = cs && cs.args[i] ? cs.args[i].label : '';
+      if (a !== null && typeof a === 'object' && typeof a.ref === 'string') return plainArg(a) + (/%/.test(label) ? ' (as %)' : /\(K\)/.test(label) ? ' (in K)' : /seconds/.test(label) ? ' (in seconds)' : '');
+      if (a !== null && typeof a === 'object') return plainArg(a);
       if (/%/.test(label)) return a + '%';
       if (/\(K\)/.test(label)) return a + 'K';
       if (/seconds/.test(label)) return 'over ' + secondsText(a);
@@ -10057,7 +10254,11 @@ function readyLight(l) {
 
      case 'trigger:schedule':
       use('at', 'offsetMinutes', 'days', 'date');
-      t('At ', timeWords(spec, node, 'at', 'offsetMinutes'));
+      var sb = nowBoundOf(node);
+      var sbSaid = sb ? [ sb.at, sb.next ? 'next ' + sb.next : null ].filter((function(x) {
+        return x;
+      })).join('; ') : '';
+      t('At ', timeWords(spec, node, 'at', 'offsetMinutes'), sbSaid ? nowSpan(sbSaid) : '');
       if (Array.isArray(node.days) && node.days.length) t(', on ', vb(node.days.map((function(d) {
         return DAY_NAMES[DAY_KEYS.indexOf(d)] || d;
       })).join(', ')));
@@ -10132,9 +10333,7 @@ function readyLight(l) {
           var verb = many && node.match === 'all' ? 'are' : 'is';
           t(who, ' ', verb + (op === 'isNot' ? ' not' : ''), ' ', vw ? vb(vw) : ph('choose a value'));
         } else {
-          t('the ', vb(attrWord(node.attribute)), ' of ', who, ' ' + (OP_WORDS[op] || decamel(op).toLowerCase()), op === 'isEmpty' ? '' : [ ' ', vw ? vb(vw) : ph('a value') ], nowWords(node) ? h('span', {
-            class: 'muted cv'
-          }, nowWords(node)) : '');
+          t('the ', vb(attrWord(node.attribute)), ' of ', who, ' ' + (OP_WORDS[op] || decamel(op).toLowerCase()), op === 'isEmpty' ? '' : [ ' ', vw ? vb(vw) : ph('a value') ]);
         }
         break;
       }
@@ -10154,7 +10353,9 @@ function readyLight(l) {
 
      case 'condition:timeWindow':
       use('from', 'to', 'fromOffsetMinutes', 'toOffsetMinutes');
-      t('The time is between ', timeWords(spec, node, 'from', 'fromOffsetMinutes'), ' and ', timeWords(spec, node, 'to', 'toOffsetMinutes'));
+      var nw = nowBoundOf(node);
+      var over = nw && nw.overnight ? 'window runs overnight' : null;
+      t('The time is between ', timeWords(spec, node, 'from', 'fromOffsetMinutes'), nw && nw.from ? nowSpan(nw.from) : '', ' and ', timeWords(spec, node, 'to', 'toOffsetMinutes'), nw && nw.to ? nowSpan(nw.to + (over ? '; ' + over : '')) : over ? nowSpan(over) : '');
       break;
 
      case 'condition:triggeredBy':
@@ -10581,6 +10782,8 @@ function readyLight(l) {
     });
     append(text, o.text);
     if (o.truth !== undefined) append(text, truthChip(o.truth));
+    var nv = nowValueAt(path, o.ctx && o.ctx.node);
+    if (nv) append(text, nowSpan(nv));
     if (o.ctx && o.ctx.node && o.ctx.node.disabled) append(text, h('span', {
       class: 'tag-off'
     }, 'skipped'));
@@ -10892,6 +11095,7 @@ function readyLight(l) {
     lineOrder = [];
     pathAlias = {};
     dropLists = {};
+    nowByNode = null;
     var page = h('div', {
       class: 'rule-read' + (valuesOn() ? '' : ' hide-truth')
     });
@@ -10941,11 +11145,11 @@ function readyLight(l) {
     if (tSorted) {
       tgroups.forEach((function(g) {
         var t0 = trs[g.i];
-        g.word = (h('span', {}, phrase('trigger', t0, g.nodes.length > 1 ? {
+        g.word = plainWords(phrase('trigger', t0, g.nodes.length > 1 ? {
           values: g.nodes.map((function(x) {
             return x.value;
           }))
-        } : null).parts).textContent || '').replace(/\s+/g, ' ').trim();
+        } : null).parts);
       }));
       tgroups.sort((function(a, b) {
         return a.word.localeCompare(b.word, undefined, {
@@ -11359,7 +11563,7 @@ function readyLight(l) {
         type: 'search',
         class: 'choose-find',
         autocomplete: 'off',
-        placeholder: 'Search steps, commands and devices',
+        placeholder: isPhone() ? 'Search steps or devices' : 'Search steps, commands and devices',
         'aria-label': 'Search all steps'
       });
       var list = h('div', {
@@ -11531,8 +11735,15 @@ function readyLight(l) {
       return o === null || o === undefined ? o : o[k];
     }), doc);
   }
+  function plainWords(parts) {
+    var box = h('span', {}, parts);
+    Array.prototype.forEach.call(box.querySelectorAll('.now-val, .cv'), (function(e) {
+      e.remove();
+    }));
+    return (box.textContent || '').replace(/\s+/g, ' ').trim();
+  }
   function condText(c, max) {
-    var t = (h('span', {}, condWords(c, false)).textContent || '').replace(/\s+/g, ' ').trim();
+    var t = plainWords(condWords(c, false));
     return t.length > max ? t.slice(0, max - 1).trim() + '…' : t;
   }
   function ifOffers(list, listPath, at) {
@@ -12545,6 +12756,9 @@ function readyLight(l) {
       class: 'preview-text'
     });
     append(p, form.o.preview ? form.o.preview() : null);
+    Array.prototype.forEach.call(p.querySelectorAll('.now-val'), (function(e) {
+      e.remove();
+    }));
     box.appendChild(p);
   }
   function formFindings() {
@@ -12644,6 +12858,7 @@ function readyLight(l) {
     var done = $('form-done'), note = $('form-note');
     done.disabled = !!prob;
     done.title = prob || '';
+    done.classList.toggle('primary', !prob && formChanged());
     note.textContent = prob || (snapNow() === form.base && !form.o.isNew ? 'No changes yet.' : 'Done keeps your changes. Cancel puts it back as it was.');
     note.className = 'fnote' + (prob ? ' err' : '');
     note.tabIndex = prob ? 0 : -1;
@@ -12808,7 +13023,10 @@ function readyLight(l) {
     if (o.isNew) return 'New step: ' + label;
     if (!isObj(ctx.node)) return label;
     var w = stepWords(ctx.node, 50);
-    return /^[A-Z][A-Z-]+( |$)/.test(w) || w.toLowerCase().indexOf(label.toLowerCase()) === 0 ? w : label + ': ' + w;
+    var verb = function(x) {
+      return (String(x).toLowerCase().match(/^[a-z']+/) || [ '' ])[0];
+    };
+    return /^[A-Z][A-Z-]+( |$)/.test(w) || w.toLowerCase().indexOf(label.toLowerCase()) === 0 || verb(w) && verb(w) === verb(label) ? w : label + ': ' + w;
   }
   function openNodeForm(ctx, o) {
     o = o || {};
@@ -13376,7 +13594,7 @@ function readyLight(l) {
     var search = h('input', {
       type: 'search',
       class: 'fdev-search',
-      placeholder: 'Search devices, rooms or what they do',
+      placeholder: isPhone() ? 'Search devices or rooms' : 'Search devices, rooms or what they do',
       'aria-label': 'Search devices',
       value: term
     });
@@ -14627,7 +14845,7 @@ function readyLight(l) {
     triggerTextDepth += 1;
     var w;
     try {
-      w = isObj(t) ? (h('span', {}, phrase('trigger', t).parts).textContent || '').replace(/\s+/g, ' ').trim() : '';
+      w = isObj(t) ? plainWords(phrase('trigger', t).parts) : '';
     } finally {
       triggerTextDepth -= 1;
     }
@@ -14640,7 +14858,7 @@ function readyLight(l) {
     })).join(' or ');
   }
   function stepWords(node, max) {
-    var t = (h('span', {}, phrase('action', node).parts).textContent || '').replace(/\s+/g, ' ').trim();
+    var t = plainWords(phrase('action', node).parts);
     max = max || 60;
     return t.length > max ? t.slice(0, max - 1).trim() + '…' : t;
   }
@@ -14720,7 +14938,7 @@ function readyLight(l) {
       recordEdit(false);
       editCount += 1;
       setDirty(true);
-      if ($('rule-name') !== document.activeElement) $('rule-name').value = typeof doc.name === 'string' ? doc.name : '';
+      if ($('rule-name') !== document.activeElement) setNameField(typeof doc.name === 'string' ? doc.name : '');
       scheduleCheck(SLOW_CHECK_DELAY);
     } catch (e) {
       docError = e.message;
@@ -14803,7 +15021,10 @@ function readyLight(l) {
     return true;
   }
   function applyCheck(res, redraw) {
-    var truthBefore = JSON.stringify(check && check.truth || null);
+    var nowSaid = function(c) {
+      return JSON.stringify(c ? [ c.truth || null, c.nowNotes || null, c.nowBounds || null ] : null);
+    };
+    var truthBefore = nowSaid(check);
     if (res.sentRule === undefined) res.sentRule = clone(doc);
     res.checkedAt = Date.now();
     if (!res.askedAt) res.askedAt = res.checkedAt;
@@ -14812,7 +15033,7 @@ function readyLight(l) {
     mergeValues(res.values, res.askedAt);
     setChecking('idle');
     renderCheck();
-    if ((redraw || JSON.stringify(res.truth || null) !== truthBefore) && !form && view === 'blocks') renderBlocks();
+    if ((redraw || nowSaid(res) !== truthBefore) && !form && view === 'blocks') renderBlocks();
   }
   function runCheck() {
     clearTimeout(checkTimer);
@@ -15015,6 +15236,7 @@ function readyLight(l) {
     rb.hidden = !(S && S.runtimeUrl);
     if (!busy) rb.textContent = runLabel();
     paintWhere();
+    rb.classList.toggle('primary', whereNeedsSend);
     paintOverlayBar();
     var panel = $('panel-live');
     hubPollSync();
@@ -15274,7 +15496,7 @@ function readyLight(l) {
     if (check.renderProblem) box.appendChild(h('p', {
       class: 'note warn'
     }, check.renderProblem));
-    (check.rendering || []).forEach((function(line, i) {
+    (check.renderingNow || check.rendering || []).forEach((function(line, i) {
       var m = /^(\s*)/.exec(line);
       var indent = m ? m[1].length : 0;
       box.appendChild(h('div', {
@@ -16048,7 +16270,7 @@ function readyLight(l) {
     rbStale = null;
     checkSeq++;
     resetCheckPanels();
-    $('rule-name').value = isObj(doc) && typeof doc.name === 'string' ? doc.name : '';
+    setNameField(isObj(doc) && typeof doc.name === 'string' ? doc.name : '');
     $('status-chip').className = 'chip plain';
     $('status-chip').textContent = 'Not checked';
     var banner = $('banner');
@@ -16101,7 +16323,8 @@ function readyLight(l) {
       setOpening(ruleId);
       api('active', {
         query: {
-          id: ruleId
+          id: ruleId,
+          withCheck: '1'
         }
       }).then((function(data) {
         opening = null;
@@ -16120,7 +16343,7 @@ function readyLight(l) {
           toast('The hub returned no document for that rule.', true);
           return;
         }
-        load(data.rule, 'installed', null, name || data.rule && data.rule.name || ruleId, null, null, null);
+        load(data.rule, 'installed', null, name || data.rule && data.rule.name || ruleId, null, null, null, data.check);
         cur.fromHub = {
           id: ruleId,
           epoch: data.epoch,
@@ -16617,6 +16840,35 @@ function readyLight(l) {
     if (elapsed < 1e4) return 1e3;
     return 2500;
   }
+  function hubRowNow(ruleId) {
+    return (S.runtime && S.runtime.rules || []).find((function(x) {
+      return x.id === ruleId;
+    })) || null;
+  }
+  function opReached(op, was, r) {
+    if (op === 'remove') return !!was && !r;
+    if (!r) return false;
+    if (op === 'run') return (r.state === 'active' || r.state === 'disabled') && (!was || String(r.version) !== String(was.version));
+    if (op === 'start') return r.state === 'active' && (!was || was.state !== 'active');
+    if (op === 'stop') return r.state === 'disabled' && (!was || was.state !== 'disabled');
+    if (op === 'pause') return r.state === 'active' && r.paused === true && (!was || was.paused !== true);
+    if (op === 'resume') return r.state === 'active' && !r.paused && (!was || was.paused === true);
+    return false;
+  }
+  function markDeleting(ruleId, on) {
+    S.deleting = S.deleting || {};
+    if (on) S.deleting[ruleId] = Date.now(); else delete S.deleting[ruleId];
+  }
+  function isDeleting(ruleId) {
+    var at = S && S.deleting && S.deleting[ruleId];
+    if (!at) return false;
+    var rf = S.runtime && S.runtime.removeFailure;
+    if (Date.now() - at > 9e4 || rf && rf.ruleId === ruleId && Number(rf.at) >= at - 5e3) {
+      delete S.deleting[ruleId];
+      return false;
+    }
+    return true;
+  }
   function watchHub(ruleId, sentAt, op) {
     if (watching) {
       clearTimeout(watching);
@@ -16624,16 +16876,22 @@ function readyLight(l) {
     }
     var tries = 0;
     var startedAt = Date.now();
+    var was = hubRowNow(ruleId);
+    var freed = false;
     var giveUp = function() {
       watching = null;
       setBusy(false);
+      if (op === 'remove') {
+        markDeleting(ruleId, false);
+        renderHubList();
+      }
       var sf = S.runtime && S.runtime.stageFailure;
       if (sf && sf.ruleId === ruleId) {
         toast(sf.message || 'The activation did not finish (' + sf.code + ').', true);
       } else {
         var ls0 = S.runtime && S.runtime.lastSubmit;
         var last = ls0 && ls0.ruleId === ruleId && ls0.notice ? ' The hub last said: ' + ls0.notice : '';
-        toast('The hub has not said it is running after 90 seconds.' + last + ' Check the On the hub panel, or open the HAI Engine app page.', true);
+        toast((op === 'remove' ? 'The hub has not finished deleting this rule after 90 seconds.' : 'The hub has not said it is running after 90 seconds.') + last + ' Check the On the hub panel, or open the HAI Engine app page.', true);
       }
     };
     var tick = function() {
@@ -16644,13 +16902,20 @@ function readyLight(l) {
         var r = res.runtime ? (res.runtime.rules || []).find((function(x) {
           return x.id === ruleId;
         })) : null;
-        var done = false;
+        var done = false, ok = false;
         if (ls && ls.ok === false && !ls.ruleId && Number(ls.at) >= sentAt - 5e3) {
           done = true;
           toast(SUBMIT_WORDS[ls.code] || 'The runtime refused the request (' + ls.code + ').', true);
         } else if (ls && ls.ruleId === ruleId && Number(ls.sentAt) === sentAt) {
-          if (op !== 'run') {
+          if (op !== 'run' && ls.ok && ls.pending) {
+            if (!freed) {
+              freed = true;
+              markDeleting(ruleId, true);
+              setBusy(false);
+            }
+          } else if (op !== 'run') {
             done = true;
+            ok = !!ls.ok;
             if (ls.ok) toast((OP_DONE[op] || 'Done.') + (opNote ? ' ' + opNote : '')); else toast('The hub could not do that: ' + ls.notice, true);
           } else if (!ls.ok) {
             done = true;
@@ -16669,6 +16934,16 @@ function readyLight(l) {
             toast('Updated to version ' + r.version + '. It is still stopped: press Start to run it.');
           }
         }
+        var rf = res.runtime ? res.runtime.removeFailure : null;
+        if (!done && op === 'remove' && rf && rf.ruleId === ruleId && Number(rf.at) >= sentAt - 5e3) {
+          done = true;
+          toast('The hub could not delete it. ' + (rf.message || ''), true);
+        }
+        if (!done && opReached(op, was, r)) {
+          done = true;
+          ok = true;
+          if (op === 'run') toast(r.state === 'active' ? 'Running on the hub, version ' + r.version + '.' : 'Updated to version ' + r.version + '. It is still stopped: press Start to run it.'); else toast((OP_DONE[op] || 'Done.') + (opNote ? ' ' + opNote : ''));
+        }
         var sf = res.runtime ? res.runtime.stageFailure : null;
         if (!done && sf && sf.ruleId === ruleId && Number(sf.at) >= sentAt - 5e3) {
           done = true;
@@ -16681,8 +16956,12 @@ function readyLight(l) {
           if (op === 'run') markRunPhase('poll');
           watching = null;
           setBusy(false);
+          if (op === 'remove') {
+            markDeleting(ruleId, false);
+            if (!ok) renderHubList();
+          }
           if (op === 'runNow' || op === 'setBoolean') refreshValues();
-          if (op === 'remove' && ls && ls.ok && isObj(doc) && doc.id === ruleId) load(newRule(), 'new', null, '', null);
+          if (op === 'remove' && ok && isObj(doc) && doc.id === ruleId) load(newRule(), 'new', null, '', null);
         } else if (elapsed >= 9e4) giveUp(); else watching = setTimeout(tick, watchDelay(elapsed));
       }), (function() {
         var elapsed = Date.now() - startedAt;
@@ -16806,7 +17085,7 @@ function readyLight(l) {
       },
       onclick: function() {
         closeSheet();
-        toast('Deleting from the hub. This takes a few seconds while the hub removes the rule\'s app.');
+        toast('Deleting from the hub. The rule shows as Deleting... until the hub has removed its app.');
         hubOp('remove', r.id, '', live ? 'stopFirst' : undefined);
       }
     }, live ? 'Stop and delete' : 'Delete'), h('button', {
@@ -19573,6 +19852,10 @@ function readyLight(l) {
             block: 'start'
           });
         } ]);
+        items.push([ 'Close editor', function() {
+          closePop(false);
+          $('btn-close-editor').click();
+        } ]);
       }
       items.push([ 'Duplicate', function() {
         closePop(false);
@@ -20362,7 +20645,7 @@ function readyLight(l) {
         aiPaint();
         aiPoll();
       }));
-    }), 2e3);
+    }), 5e3);
   }
   function aiOff() {
     var a = S && S.ai;
@@ -20431,10 +20714,21 @@ function readyLight(l) {
     aiAmendAsk();
   }));
   $('rule-name').addEventListener('input', (function(e) {
+    if (/[\r\n]/.test(e.target.value)) e.target.value = e.target.value.replace(/[\r\n]+/g, ' ');
+    fitNameField();
     if (!isObj(doc)) return;
     setOrDelete(doc, 'name', e.target.value);
     edited(false, true);
   }));
+  $('rule-name').addEventListener('keydown', (function(e) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.target.blur();
+    }
+  }));
+  if (typeof ResizeObserver === 'function') new ResizeObserver((function() {
+    setTimeout(fitNameField, 0);
+  })).observe($('rule-name')); else window.addEventListener('resize', fitNameField);
   window.addEventListener('beforeunload', (function(e) {
     if (dirty) {
       e.preventDefault();
@@ -20491,8 +20785,10 @@ function readyLight(l) {
     var r = hubRuleFor(d.ruleId);
     return !r ? ' · not on the hub' : sameAsHub(d, r) ? ' · same as the hub' : ' · differs from the hub';
   }
+  var whereNeedsSend = true;
   function paintWhere() {
     var el = $('where');
+    whereNeedsSend = true;
     if (!el) return;
     el.textContent = '';
     var k = cur && cur.kind;
@@ -20502,11 +20798,13 @@ function readyLight(l) {
       el.hidden = true;
       return;
     }
+    whereNeedsSend = false;
     var d = k === 'draft' ? (S.drafts || []).find((function(x) {
       return x.id === cur.id;
     })) : draftForRule(id);
     var chip, words, acts = [];
     var send = function(label) {
+      whereNeedsSend = true;
       return h('button', {
         type: 'button',
         class: 'btn small primary',
@@ -21089,6 +21387,20 @@ function readyLight(l) {
       if (hpa) ul.appendChild(hpa);
     }
     hcut.shown.forEach((function(r) {
+      if (isDeleting(r.id)) {
+        ul.appendChild(h('li', {}, h('button', {
+          type: 'button',
+          class: 'nav-item',
+          'data-id': r.id,
+          disabled: true,
+          title: 'The hub is deleting this rule. It leaves the list when the hub has removed its app.'
+        }, h('span', {
+          class: 'nav-name'
+        }, r.name || r.id), h('span', {
+          class: 'nav-meta'
+        }, 'Deleting…'))));
+        return;
+      }
       var draft = drafts.find((function(d) {
         return d.ruleId === r.id;
       }));
@@ -21153,13 +21465,30 @@ function readyLight(l) {
       return !/^HAI (Engine|Migration)\b/i.test(String(x && x.name || ''));
     })) : xs;
   }
-  function openingState() {
-    return api('state').then((function(st) {
-      return api('fixed', {
+  var FIXED_V = new URLSearchParams(location.search).get('f') || '';
+  function openingState(fixedP) {
+    if (fixedP === undefined) {
+      fixedP = FIXED_V ? api('fixed', {
+        query: {
+          v: FIXED_V
+        }
+      }) : null;
+      if (fixedP) fixedP.catch((function() {}));
+    }
+    return api('state', {
+      query: {
+        boot: '1'
+      }
+    }).then((function(st) {
+      if (st.deleteJob && st.deleteJob.state === 'running') return deleteWait().then((function() {
+        return openingState(fixedP);
+      }));
+      var got = fixedP && st.fixed === FIXED_V ? fixedP : api('fixed', {
         query: {
           v: st.fixed || ''
         }
-      }).then((function(fx) {
+      });
+      return got.then((function(fx) {
         st.specs = fx.specs;
         st.commands = fx.commands;
         st.attributeValues = fx.attributeValues;
@@ -21167,24 +21496,17 @@ function readyLight(l) {
       }));
     }));
   }
-  function bootDeleteCheck() {
-    return api('delete-many').then((function(res) {
-      var j = res && res.job;
-      if (!j || j.state !== 'running') return null;
-      document.body.appendChild($('sheet'));
-      $('loading').textContent = 'A delete is running on the hub. The editor opens when it has finished.';
-      return new Promise((function(done) {
-        watchBulk(done);
-      }));
-    }), (function() {
-      return null;
+  function deleteWait() {
+    document.body.appendChild($('sheet'));
+    $('loading').textContent = 'A delete is running on the hub. The editor opens when it has finished.';
+    return new Promise((function(done) {
+      watchBulk(done);
+    })).then((function() {
+      $('loading').textContent = 'Loading the editor...';
     }));
   }
   function start() {
-    bootDeleteCheck().then((function() {
-      $('loading').textContent = 'Loading the editor...';
-      return openingState();
-    })).then((function(st) {
+    openingState().then((function(st) {
       S = st;
       paintAi();
       S.devices = devSorted(noHaiApps(st.devices));
