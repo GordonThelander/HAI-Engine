@@ -1544,29 +1544,92 @@ return s.startsWith('dev:') ? s.substring(4) : s
 is: 'is', isNot: 'is not', above: 'is above', below: 'is below',
 atLeast: 'is at least', atMost: 'is at most', contains: 'contains', isEmpty: 'is empty', between: 'is between', notBetween: 'is not between',
 ]
+@Field static final Map RENDER_UNITS = [temperature: '°', heatingSetpoint: '°', coolingSetpoint: '°', thermostatSetpoint: '°',
+level: '%', humidity: '%', battery: '%', saturation: '%', position: '%', volume: '%',
+illuminance: ' lux', power: ' W', energy: ' kWh', colorTemperature: ' K', voltage: ' V', current: ' A', carbonDioxide: ' ppm']
+@Field static final Map RENDER_VALUE_WORDS = [presence: ['not present': 'away'], acceleration: [active: 'moving', inactive: 'still']]
+String rUnitSaid(Object attribute, Object v) {
+boolean number = v instanceof Number || (v instanceof String && ((String) v) ==~ /-?\d+(\.\d+)?/)
+return "${v}${number ? (RENDER_UNITS[attribute as String] ?: '') : ''}".toString()
+}
+String rValueSaid(Object attribute, Object v) {
+Object w = ((Map) (RENDER_VALUE_WORDS[attribute as String] ?: [:])).get(v as String)
+return (w ?: v) as String
+}
 String rCompareValue(Map doc, Map c) {
 if (c.op == 'isEmpty') return ''
 Object v = c.value
 if (v instanceof Map) {
 Map m = v
 String off = m.offset == null ? '' : " ${(m.offset as BigDecimal) < 0 ? 'minus' : 'plus'} ${(m.offset as BigDecimal).abs()}".toString()
-return ' ' + (m.attribute ? "the ${m.attribute} of ${rName(doc, m.ref)}".toString() : rName(doc, m.ref)) + off
+return ' ' + (m.attribute ? "the ${rAttr(m.attribute)} of ${rName(doc, m.ref)}".toString() : rName(doc, m.ref)) + off
 }
-if (v instanceof List && ((List) v).size() == 2) return " ${((List) v)[0]} and ${((List) v)[1]}".toString()
-return " ${v}".toString()
+if (v instanceof List && ((List) v).size() == 2) return " ${((List) v)[0]} and ${rUnitSaid(c.attribute, ((List) v)[1])}".toString()
+return " ${rUnitSaid(c.attribute, v)}".toString()
 }
 String rName(Map doc, Object key) {
 Map ref = ((Map) (doc.refs ?: [:])).get(key)
 if (key == null) return '(no device chosen)'
 if (ref == null) return "[unknown ${key}]".toString()
 if (ref.kind == 'eventDevice') return 'the device that fired the trigger'
+if (ref.kind == 'variable' && ref.id == PRIVATE_BOOLEAN_ID) return 'Private Boolean'
 return (ref.name ?: key) as String
+}
+String rList(List names, String conj) {
+return names.isEmpty() ? '' : names.size() == 1 ? names[0] as String : names[0..-2].join(', ') + " ${conj} " + names[-1]
+}
+String rAttr(Object a) { return a == null ? '' : (a as String).replaceAll(/([a-z0-9])([A-Z])/, '$1 $2').toLowerCase().replaceAll(/\bcolor\b/, 'colour') }
+@Field static final List RENDER_SELF_VALUES = ['switch', 'motion', 'contact', 'presence', 'lock', 'door', 'water', 'acceleration',
+'valve', 'smoke', 'carbonMonoxide', 'shock', 'sleeping', 'mute', 'windowShade', 'tamper', 'sound']
+@Field static final Map RENDER_TRIGGER_VERBS = [
+'switch': [on: ['turns on', 'turn on'], off: ['turns off', 'turn off']],
+contact: [open: ['opens', 'open'], closed: ['closes', 'close']],
+presence: [present: ['arrives', 'arrive'], 'not present': ['leaves', 'leave']],
+acceleration: [active: ['starts moving', 'start moving'], inactive: ['stops moving', 'stop moving']],
+motion: [active: ['detects motion', 'detect motion'], inactive: ['stops detecting motion', 'stop detecting motion']],
+lock: [locked: ['locks', 'lock'], unlocked: ['unlocks', 'unlock']],
+water: [wet: ['detects water', 'detect water'], dry: ['dries', 'dry']],
+smoke: [detected: ['detects smoke', 'detect smoke'], clear: ['clears', 'clear']]]
+@Field static final Map RENDER_STATE_VERBS = [motion: [active: ['detects motion', 'detect motion'], inactive: ['detects no motion', 'detect no motion']]]
+String rTriggerVerb(Object attribute, Object v, boolean many) {
+List w = ((Map) (RENDER_TRIGGER_VERBS[attribute as String] ?: [:])).get(v as String)
+return w == null ? null : (w[many ? 1 : 0] as String)
+}
+String rStays(Map doc, Map c, Object seconds) {
+String len = rSeconds(seconds)
+if (c != null && c.type == 'deviceAttribute' && c.ref != null && !(c.refs instanceof List && !((List) c.refs).isEmpty()) &&
+c.attribute in RENDER_SELF_VALUES && (c.op ?: 'is') == 'is' && c.containsKey('value') && !(c.value instanceof Map) &&
+RENDER_STATE_VERBS[c.attribute as String] == null && c.freshSeconds == null)
+return "${rName(doc, c.ref)} stays ${rValueSaid(c.attribute, c.value)} ${len}".toString()
+return "${rUnbracketed(renderCondition(doc, c))} for ${len}".toString()
+}
+String rWhoMany(List names, boolean all) {
+if (names.size() == 2) return all ? "both ${names[0]} and ${names[1]}".toString() : "${names[0]} or ${names[1]}".toString()
+return "${all ? 'all of' : 'any of'} ${rList(names, all ? 'and' : 'or')}".toString()
+}
+@Field static final Map RENDER_NOT_OPS = [
+is: 'is not', isNot: 'is', above: 'is not above', below: 'is not below', atLeast: 'is not at least', atMost: 'is not at most',
+contains: 'does not contain', matches: 'does not match', isEmpty: 'is not empty', between: 'is not between', notBetween: 'is between',
+]
+@Field static final Map RENDER_LOCATION_EVENTS = [systemStart: 'a start-up', severeLoad: 'a severe load', zigbeeOff: 'Zigbee going off',
+zigbeeOn: 'Zigbee coming on', zwaveCrashed: 'a Z-Wave crash', sunrise: 'sunrise', sunset: 'sunset', sunriseTime: 'a new sunrise time',
+sunsetTime: 'a new sunset time', lowMemory: 'low memory']
+String rArticle(String w) { return (w ?: '') ==~ /(?i)^[aeiou].*/ ? 'an' : 'a' }
+String rPassed(Object seconds) {
+String s = rSeconds(seconds)
+return "${s} ${s.startsWith('1 ') ? 'has' : 'have'} passed".toString()
+}
+String rWhose(Map doc, Object key, Object attribute) {
+Map ref = ((Map) (doc.refs ?: [:])).get(key)
+if (attribute == null) return "${rName(doc, key)} (no reading chosen)".toString()
+if (ref?.kind == 'eventDevice') return "the ${rAttr(attribute)} of ${rName(doc, key)}".toString()
+return "${rName(doc, key)}'s ${rAttr(attribute)}".toString()
 }
 String rSeconds(Object s) {
 long n = (s as long)
-if (n % 3600 == 0 && n >= 3600) return "${n / 3600} hour${n == 3600 ? '' : 's'}".toString()
-if (n % 60 == 0 && n >= 60) return "${n / 60} minute${n == 60 ? '' : 's'}".toString()
-return "${n} second${n == 1 ? '' : 's'}".toString()
+if (n % 3600 == 0 && n >= 3600) return "${n / 3600} h".toString()
+if (n % 60 == 0 && n >= 60) return "${n / 60} min".toString()
+return "${n} s".toString()
 }
 String rTimeSpec(Object spec, Object offset, Map doc = null) {
 String s = spec instanceof Map ? "the time in ${rName(doc, ((Map) spec).ref)}".toString() : spec as String
@@ -1574,8 +1637,9 @@ if (offset instanceof Map) return "${s}, moved by ${rName(doc, ((Map) offset).re
 if (s != 'sunrise' && s != 'sunset' && !(spec instanceof Map)) return s
 long off = offset == null ? 0L : (offset as long)
 if (off == 0L) return s
-return "${Math.abs(off)} minutes ${off < 0 ? 'before' : 'after'} ${s}".toString()
+return "${Math.abs(off)} min ${off < 0 ? 'before' : 'after'} ${s}".toString()
 }
+@Field static final List RENDER_CRON_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 @Field static final Map RENDER_DAYS = [mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday']
 String rCron(Object cron) {
 Map c = timeCronParse(cron)
@@ -1603,17 +1667,17 @@ if (dom?.days) day = " on day ${f[3]} of the month"
 else if (dom?.last != null) day = dom.last == 0 ? ' on the last day of the month' : " ${dom.last} days before the end of the month"
 else if (dom?.lastWeekday) day = ' on the last weekday of the month'
 else if (dom?.nearWeekday) day = " on the weekday nearest day ${dom.nearWeekday}"
-else if (dow?.days) day = ' on ' + ((List) dow.days).collect { TIME_CRON_DAYS[(it as int) - 1] }.join(', ')
-else if (dow?.nth) day = " on the ${ord[dow.nth as int]} ${TIME_CRON_DAYS[(dow.day as int) - 1]} of the month"
-else if (dow?.lastOf) day = " on the last ${TIME_CRON_DAYS[(dow.lastOf as int) - 1]} of the month"
-String mon = f[4] in ['*', '?'] ? '' : " in ${((List) c.month).collect { TIME_CRON_MONTHS[(it as int) - 1] }.join(', ')}"
+else if (dow?.days) day = ' on ' + rList(((List) dow.days).collect { RENDER_CRON_DAYS[(it as int) - 1] }, 'and')
+else if (dow?.nth) day = " on the ${ord[dow.nth as int]} ${RENDER_CRON_DAYS[(dow.day as int) - 1]} of the month"
+else if (dow?.lastOf) day = " on the last ${RENDER_CRON_DAYS[(dow.lastOf as int) - 1]} of the month"
+String mon = f[4] in ['*', '?'] ? '' : " in ${rList(((List) c.month).collect { RENDER_MONTHS[(it as int) - 1] }, 'and')}"
 String yr = f.size() > 6 && f[6] != '*' ? " in ${f[6]}" : ''
 return "${when}${day}${mon}${yr}".toString()
 }
 String renderTrigger(Map doc, Map t) {
 if (t.condition != null) {
 Map bare = new LinkedHashMap(t); bare.remove('condition')
-return "${renderTrigger(doc, bare)}, if ${renderCondition(doc, (Map) t.condition)}".toString()
+return "${renderTrigger(doc, bare)}, if ${rUnbracketed(renderCondition(doc, (Map) t.condition))}".toString()
 }
 return rTriggerWords(doc, t) + rNowBracket(doc, t)
 }
@@ -1621,26 +1685,35 @@ String rTriggerWords(Map doc, Map t) {
 switch (t.kind) {
 case 'deviceAttribute':
 String who = rName(doc, t.ref)
-String disc = (t.discipline == 'event') ? ' (every report, even a repeat)' : ''
+String disc = ''
 if (t.eventType != null) disc += " (${t.eventType} events only)"
-if (t.op != null) return "${who} ${t.attribute} changes to a value that ${RENDER_OPS[t.op] ?: t.op}${rCompareValue(doc, t)}${disc}".toString()
-if (t.containsKey('value')) return "${who} ${t.attribute} becomes ${t.value}${disc}".toString()
-return "${who} ${t.attribute} changes${disc}".toString()
+boolean plain = t.op == null || t.op == 'is'
+if (plain && t.containsKey('value') && !(t.value instanceof Map)) {
+String v = t.value as String
+String verb = rTriggerVerb(t.attribute, v, false)
+if (verb != null) return "${who} ${verb}${disc}".toString()
+return "${rWhose(doc, t.ref, t.attribute)} changes to ${rUnitSaid(t.attribute, v)}${disc}".toString()
+}
+if (!plain) return "${rWhose(doc, t.ref, t.attribute)} changes to a value that ${RENDER_OPS[t.op] ?: t.op}${rCompareValue(doc, t)}${disc}".toString()
+if (t.containsKey('value')) return "${rWhose(doc, t.ref, t.attribute)} changes to${rCompareValue(doc, t)}${disc}".toString()
+return "${rWhose(doc, t.ref, t.attribute)} changes${disc}".toString()
 case 'threshold':
-String dir = (t.op == 'below' || t.op == 'atMost') ? 'falls below' : 'rises above'
-return "${rName(doc, t.ref)} ${t.attribute} ${dir} ${t.value}".toString()
+String dir = [above: 'rises above', below: 'falls below', atLeast: 'reaches', atMost: 'drops to'].get(t.op) ?: 'crosses'
+return "${rWhose(doc, t.ref, t.attribute)} ${dir} ${rUnitSaid(t.attribute, t.value)}".toString()
 case 'duration':
-return "${renderCondition(doc, (Map) t.predicate)} for ${rSeconds(t.seconds)} without a break".toString()
+return rStays(doc, t.predicate, t.seconds)
 case 'button':
 String verb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', released: 'released']
 .get(t.action ?: 'pushed') ?: (t.action as String)
 return "button ${t.number} on ${rName(doc, t.ref)} is ${verb}".toString()
 case 'schedule':
 String on = t.date ? ((t.date as String).size() == 5 ? " every year on ${rDateSaid(t.date as String, false)}" : " on ${rDateSaid(t.date as String)}") :
-(t.days ? " on ${((List) t.days).collect { RENDER_DAYS[it] ?: it }.join(', ')}" : '')
+(t.days ? " on ${rList(((List) t.days).collect { RENDER_DAYS[it] ?: it }, 'and')}" : '')
 return "it is ${rTimeSpec(t.at, t.offsetMinutes, doc)}${on}".toString()
 case 'periodic':
-return "the schedule ${t.cron} comes round (${rCron(t.cron)})".toString()
+String cronSaid = rCron(t.cron)
+return cronSaid == 'not a valid schedule' ? "the schedule ${t.cron} comes round (not a valid schedule)".toString()
+: "the schedule comes round ${cronSaid} (${t.cron})".toString()
 case 'mode':
 return t.to ? "the mode changes to ${((List) t.to).join(' or ')}".toString() : 'the mode changes'
 case 'hubVariable':
@@ -1650,15 +1723,34 @@ return 'another rule runs this one'
 case 'endpoint':
 return "its end point is called"
 case 'rulePaused':
-return "${rName(doc, t.ref)} is ${t.value == false ? 'resumed' : 'paused'}".toString()
+return "the rule ${rName(doc, t.ref)} is ${t.value == false ? 'resumed' : 'paused'}".toString()
 case 'hsmStatus':
 return t.to ? "HSM's status changes to ${rHsmSaid((List) t.to)}".toString() : "HSM's status changes"
 case 'hsmAlert':
-return t.alerts ? "HSM raises a ${((List) t.alerts).join(' or ')} alert".toString() : 'HSM raises any alert'
+if (!t.alerts) return 'HSM raises any alert'
+String alerts = rList((List) t.alerts, 'or')
+return "HSM raises ${rArticle(alerts)} ${alerts} alert".toString()
 case 'locationEvent':
-return "the hub reports ${((List) (t.events ?: [])).join(' or ')}".toString()
+return "the hub reports ${rList(((List) (t.events ?: [])).collect { RENDER_LOCATION_EVENTS[it] ?: it }, 'or')}".toString()
 }
 return "[unrecognised trigger ${t.kind}]".toString()
+}
+String rBracketed(String s) {
+if (s.startsWith('(') && s.endsWith(')')) {
+int depth = 0
+boolean whole = true
+for (int i = 0; i < s.length(); i++) {
+char ch = s.charAt(i)
+if (ch == (char) '(') depth++
+else if (ch == (char) ')') depth--
+if (depth == 0 && i < s.length() - 1) { whole = false; break }
+}
+if (whole) return s
+}
+return "(${s})".toString()
+}
+String rUnbracketed(String s) {
+return s != null && s.length() > 1 && rBracketed(s) == s ? s.substring(1, s.length() - 1) : s
 }
 String rCountLead(Map c) {
 Object min = c.min
@@ -1668,90 +1760,176 @@ if (min == 1 && max == 1) return 'exactly one of these is true'
 if (min == max) return "exactly ${min} of these are true".toString()
 return "from ${min} to ${max} of these are true".toString()
 }
-String renderCondition(Map doc, Map c) {
-if (c == null) return 'always'
+String renderCondition(Map doc, Map c) { return rCondition(doc, c, false) }
+String rNot(Map doc, Map inner) {
+if (inner == null) return 'never'
+if (inner.type == 'not') return rCondition(doc, inner.of, false)
+if ((inner.type == 'all' || inner.type == 'any') && inner.of instanceof List) {
+List parts = ((List) inner.of).collect { renderCondition(doc, it) }
+if (parts.size() == 1) return rNot(doc, ((List) inner.of)[0])
+if (!parts.isEmpty()) return "(${inner.type == 'all' ? 'not all of these are true' : 'none of these is true'}: ${parts.join('; ')})".toString()
+}
+String said = rCondition(doc, inner, true)
+return said != null ? said : "(it is not the case that ${renderCondition(doc, inner)})".toString()
+}
+String rCondition(Map doc, Map c, boolean neg) {
+if (c == null) return neg ? null : 'always'
 switch (c.type) {
 case 'all':
+if (neg) return null
 List parts = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 if (parts.isEmpty()) return 'always'
 return parts.size() == 1 ? parts[0] : "(${parts.join(' and ')})".toString()
 case 'any':
+if (neg) return null
 List parts = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 if (parts.isEmpty()) return 'never'
 return parts.size() == 1 ? parts[0] : "(${parts.join(' or ')})".toString()
 case 'not':
-return "not ${renderCondition(doc, (Map) c.of)}".toString()
+return neg ? renderCondition(doc, c.of) : rNot(doc, c.of)
 case 'xor':
+if (neg) return null
 List xs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return xs.size() == 2 ? "(either ${xs[0]} or ${xs[1]}, not both)".toString() : "(an odd number of: ${xs.join('; ')})".toString()
 case 'count':
+if (neg) return null
 List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
-String what = c.attribute == null ? 'anything' : (c.containsKey('value') ? "${c.attribute} ${c.value}".toString() : c.attribute as String)
-return "${c.op == 'below' ? 'less than' : 'at least'} ${rSeconds(c.seconds)} have passed since ${rName(doc, c.ref)} last reported ${what}${rNowBracket(doc, c)}".toString()
+boolean below = (c.op == 'below') != neg
+return "${below ? 'less than' : 'at least'} ${rPassed(c.seconds)} since ${rSinceWhat(doc, c)}${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
-return "it is ${((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }.join(' or ')}${rNowBracket(doc, c)}".toString()
+return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
-Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : rDateSaid(x as String) }
-return (c.to == null ? "the date is ${day(c.from)}".toString() : "the date is from ${day(c.from)} to ${day(c.to)}".toString()) + rNowBracket(doc, c)
+return rDateRangeSaid(doc, c, neg)
 case 'deviceAttribute':
-List keys = []
-if (c.ref) keys << c.ref
-if (c.refs instanceof List) keys.addAll((List) c.refs)
-String who = keys.collect { rName(doc, it) }.join(', ')
-String lead = keys.size() > 1 ? "${c.match == 'all' ? 'all of' : 'any of'} ${who}" : who
-String fresh = c.freshSeconds != null ? " (reading no older than ${rSeconds(c.freshSeconds)})" : ''
-String buttonVerb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', released: 'released'].get(c.attribute)
-if (buttonVerb != null && keys.size() == 1 && (c.op ?: 'is') == 'is') {
-return "the last button ${buttonVerb} on ${who} was number ${c.value}${fresh}".toString()
-}
-Map word = c.everyday instanceof String ? EVERYDAY_WORDS.get(c.everyday) : null
-if (word != null) {
-String how = c.op == 'matches' ? "by what ${lead} reports".toString()
-: "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${c.attribute == 'illuminance' ? ' lux' : ''}".toString()
-return "it is ${word.say} (${how})${fresh}${rNowBracket(doc, c)}".toString()
-}
-return "${lead} ${c.attribute} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${fresh}${rNowBracket(doc, c)}".toString()
+return rDeviceCondition(doc, c, neg)
 case 'variable':
-return "${rName(doc, c.ref)} ${RENDER_OPS[c.op ?: 'is'] ?: c.op}${rCompareValue(doc, c)}${rNowBracket(doc, c)}".toString()
+String vop = neg ? RENDER_NOT_OPS[c.op ?: 'is'] : RENDER_OPS[c.op ?: 'is']
+if (neg && vop == null) return null
+String vv = c.value instanceof String && c.op != 'isEmpty' ? " \"${c.value}\"".toString() : rCompareValue(doc, c)
+return "${rName(doc, c.ref)} ${vop ?: c.op}${vv}${rNowBracket(doc, c)}".toString()
 case 'mode':
 List names = coreModeNames(doc, c)
+String is = neg ? 'is not' : 'is'
 if (names.isEmpty()) {
 boolean chose = c.refs instanceof List && !((List) c.refs).isEmpty() || c.ref != null
-return chose ? 'the mode is (a mode this rule does not declare)' : 'the mode is (no mode chosen)'
+return chose ? "mode ${is} (a mode this rule does not declare)".toString() : "mode ${is} (no mode chosen)".toString()
 }
-String last = names.last() as String
-return "the mode is ${names.size() == 1 ? last : names[0..-2].join(', ') + ' or ' + last}${rNowBracket(doc, c)}".toString()
+return "mode ${is} ${rList(names, 'or')}${rNowBracket(doc, c)}".toString()
 case 'timeWindow':
 Map nw = rNowWindowOf(doc, c)
 String fromAt = nw?.from != null ? " (${nw.from})" : ''
-String over = nw?.overnight ? 'window runs overnight' : null
-String toAt = nw?.to != null ? " (${nw.to}${over ? '; ' + over : ''})" : (over ? " (${over})" : '')
-return "it is between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)}${fromAt} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}${toAt}".toString()
+String toAt = nw?.to != null ? " (${nw.to})" : ''
+return "time ${neg ? 'not ' : ''}between ${rTimeSpec(c.from, c.fromOffsetMinutes, doc)}${fromAt} and ${rTimeSpec(c.to, c.toOffsetMinutes, doc)}${toAt}".toString()
 case 'rulePaused':
-return "${rName(doc, c.ref)} is ${c.value == false ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
+return "the rule ${rName(doc, c.ref)} is ${(c.value == false) != neg ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
+if (neg) return null
 return (c.value == 'timeout' ? 'the wait before this step gave up'
 : 'the wait before this step ended on what it was waiting for')
 case 'hsmStatus':
-return "HSM's status is ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
+return "HSM's status ${neg ? 'is not' : 'is'} ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
 List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
-return "it was started by ${started.join(' or ')}".toString()
+return "${neg ? 'not ' : ''}started by ${started.join(' or ')}".toString()
 }
-return "[unrecognised condition ${c.type}]".toString()
+return neg ? null : "[unrecognised condition ${c.type}]".toString()
+}
+String rSinceWhat(Map doc, Map c) {
+String who = rName(doc, c.ref)
+if (c.attribute == null) return "${who} last reported anything".toString()
+if (!c.containsKey('value')) return "${rWhose(doc, c.ref, c.attribute)} was last reported".toString()
+if (c.attribute in RENDER_SELF_VALUES) return "${who} was last reported ${rValueSaid(c.attribute, c.value)}".toString()
+return "${rWhose(doc, c.ref, c.attribute)} was last reported as ${c.value}".toString()
+}
+String rDateRangeSaid(Map doc, Map c, boolean neg) {
+Closure yearly = { Object x -> x instanceof String && ((String) x) ==~ /\d{2}-\d{2}/ }
+boolean everyYear = yearly(c.from) && (c.to == null || yearly(c.to))
+Closure day = { Object x -> x instanceof Map ? rName(doc, ((Map) x).ref) : rDateSaid(x as String, !everyYear) }
+String is = neg ? 'is not' : 'is'
+boolean oneDay = c.to == null || c.to == c.from
+String said = oneDay ? "the date ${is} ${day(c.from)}".toString() : "the date ${is} between ${day(c.from)} and ${day(c.to)}".toString()
+String now = rNowBracket(doc, c)
+if (oneDay && now) now = now.replaceAll(/^ \((\S+) to \1\)$/, ' ($1)')
+if (!everyYear) return said + now
+return now ? "${said} (every year: ${now.substring(2, now.length() - 1)})".toString() : "${said} (every year)".toString()
+}
+String rDeviceCondition(Map doc, Map c, boolean neg) {
+List keys = []
+if (c.ref) keys << c.ref
+if (c.refs instanceof List) keys.addAll((List) c.refs)
+if (neg && keys.size() > 1) return null
+boolean all = c.match == 'all'
+List names = keys.collect { rName(doc, it) }
+String who = names.isEmpty() ? '(no device chosen)' : names.size() == 1 ? names[0] as String : "${all ? 'all of' : 'any of'} ${rList(names, all ? 'and' : 'or')}".toString()
+String fresh = c.freshSeconds != null ? " (reading no older than ${rSeconds(c.freshSeconds)})" : ''
+String op = c.op ?: 'is'
+if (neg && RENDER_NOT_OPS[op] == null) return null
+String opSaid = (neg ? RENDER_NOT_OPS[op] : RENDER_OPS[op]) ?: op
+String buttonVerb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', released: 'released'].get(c.attribute)
+if (buttonVerb != null && keys.size() == 1 && op == 'is') {
+return "the last button ${buttonVerb} on ${who} was ${neg ? 'not ' : ''}number ${c.value}${fresh}".toString()
+}
+if (c.attribute == null) return "${who} (no reading chosen)".toString()
+String whose = names.size() > 1 ? "the ${rAttr(c.attribute)} of ${all ? 'each of' : 'any of'} ${rList(names, all ? 'and' : 'or')}".toString()
+: "the ${rAttr(c.attribute)} of ${who}".toString()
+String shortWho = "${names.size() > 1 ? rWhoMany(names, all) : who} ${rAttr(c.attribute)}".toString()
+String shortOp = opSaid in ['is above', 'is below', 'is at least', 'is at most', 'is between', 'is not between'] ? opSaid.substring(3) : opSaid
+Map word = c.everyday instanceof String ? EVERYDAY_WORDS.get(c.everyday) : null
+if (word != null) {
+String how = op == 'matches' ? "as ${who} reports it".toString()
+: "${whose} ${RENDER_OPS[op] ?: op}${rCompareValue(doc, c)}".toString()
+return "it is ${neg ? 'not ' : ''}${word.say} (${how})${fresh}${rNowBracket(doc, c)}".toString()
+}
+if (c.attribute in RENDER_SELF_VALUES && (op == 'is' || op == 'isNot') && !(c.value instanceof Map)) {
+boolean not = (op == 'isNot') != neg
+boolean plural = names.size() > 1 && all
+String whoS = names.size() > 1 ? rWhoMany(names, all) : who
+List sv = ((Map) (RENDER_STATE_VERBS[c.attribute as String] ?: [:])).get(c.value as String)
+if (sv != null && !not) return "${whoS} ${sv[plural ? 1 : 0]}${fresh}${rNowBracket(doc, c)}".toString()
+if (sv != null && c.value == 'active') return "${whoS} ${plural ? 'do' : 'does'} not detect motion${fresh}${rNowBracket(doc, c)}".toString()
+String verb = plural ? 'are' : 'is'
+String said = c.containsKey('value') ? ' ' + rValueSaid(c.attribute, c.value) : rCompareValue(doc, c)
+return "${whoS} ${verb}${not ? ' not' : ''}${said}${fresh}${rNowBracket(doc, c)}".toString()
+}
+String cv = rCompareValue(doc, c).replaceFirst(/(\d) (lux|W|kWh|K|V|A|ppm)$/, '$1')
+return "${shortWho} ${shortOp}${cv}${fresh}${rNowNumbers(doc, keys, c.attribute)}".toString()
+}
+String rNowNumbers(Map doc, List keys, Object attribute) {
+Map ctx = rNowCtx(doc)
+if (ctx == null || attribute == null || keys.isEmpty() || keys.size() > 3) return ''
+Map devs = (((Map) ctx.inv).devices ?: [:])
+List vals = keys.collect { Object k ->
+Map ref = ((Map) (doc.refs ?: [:])).get(k)
+Map dev = ref?.kind == 'device' && ref.id != null ? devs.get(ref.id as String) : null
+Object st = dev == null || dev.valuesRead == false ? null : ((Map) (dev.currentStates ?: [:])).get(attribute as String)
+st instanceof Map ? ((Map) st).value : null
+}
+if (vals.any { !(it instanceof Number || (it instanceof String && ((String) it) ==~ /-?\d+(\.\d+)?/)) }) return ''
+return " (${vals.collect { rNowSay(it) }.join(', ')})".toString()
 }
 String rStartedBy(Map doc, Object index) {
 List triggers = (doc.triggers ?: [])
 int n = (index instanceof Number) ? (index as int) : -1
 if (n < 0 || n >= triggers.size() || !(triggers[n] instanceof Map)) return "[unknown trigger ${index}]".toString()
 Map t = triggers[n]
-String said = renderTrigger(doc, t)
-if (t.kind == 'button') return said.replaceFirst(/ is (\S+)$/, ' being $1')
-return "the trigger \"${said}\"".toString()
+if (t.kind == 'button') {
+String verb = [pushed: 'pushed', held: 'held', doubleTapped: 'double-tapped', released: 'released'].get(t.action ?: 'pushed') ?: (t.action as String)
+boolean several = triggers.findAll { it instanceof Map && ((Map) it).kind == 'button' }.collect { ((Map) it).ref }.unique().size() > 1
+return "Button ${t.number} ${verb}${several ? ' on ' + rName(doc, t.ref) : ''}".toString()
+}
+Map bare = new LinkedHashMap(t); bare.remove('condition')
+return renderTrigger(doc, bare)
 }
 @Field static final String RENDER_NOW = '_now'
+Map rNowCtx(Map doc) { Object c = doc?.get(RENDER_NOW); return c instanceof Map ? c : null }
+String rNowSay(Object v) {
+if (v instanceof BigDecimal) return ((BigDecimal) v).stripTrailingZeros().toPlainString()
+if (v instanceof Double || v instanceof Float) return new BigDecimal(v.toString()).stripTrailingZeros().toPlainString()
+String s = v == null ? '' : v.toString()
+return s.length() > 40 ? s.take(39) + '…' : s
+}
 @Field static final Map RENDER_HSM_WORDS = [armedAway: 'Armed away', armingAway: 'Arming away', armedHome: 'Armed home',
 armingHome: 'Arming home', armedNight: 'Armed night', armingNight: 'Arming night', disarmed: 'Disarmed', allDisarmed: 'All disarmed']
 @Field static final List RENDER_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',

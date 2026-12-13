@@ -161,7 +161,10 @@ return new Date(ms).toString()
 Map ruleLastRun(Map rt) {
 List runs = ((Map) (rt.trace ?: [:])).runs
 if (runs == null || runs.isEmpty()) return null
-Map last = runs[runs.size() - 1]
+Map last = runs.reverse().find { Object r ->
+((List) (((Map) r).head ?: [])).any { ((Map) it).w != 'variableWritten' }
+}
+if (last == null) return null
 List head = last.head
 Long at = head != null && !head.isEmpty() ? (((Map) head[0]).t as Long) : null
 String how = null
@@ -355,7 +358,8 @@ descriptionText: "HAI rule ${call.from} runs ${call.target}".toString())
 },
 announceControl: { Map call ->
 sendLocationEvent(name: RT_CONTROL_EVENT, value: call.target as String, isStateChange: true, displayed: false,
-data: ruleSigned(RT_CONTROL_EVENT, call.target, [op: call.op, value: call.value, from: call.from, depth: call.depth]),
+data: ruleSigned(RT_CONTROL_EVENT, call.target, [op: call.op, value: call.value, from: call.from, depth: call.depth,
+onlyIfLockedBy: call.onlyIfLockedBy]),
 descriptionText: "HAI rule ${call.from}: ${call.op} ${call.target}".toString())
 },
 log : { Map line -> line.level == 'warn' ? log.warn(line.text as String) : log.info(line.text as String) },
@@ -1802,6 +1806,7 @@ return null
 ]
 @Field static final List CAPTURE_ATTRIBUTES = ['switch', 'level', 'colorTemperature', 'hue', 'saturation', 'colorMode', 'valve', 'lock',
 'position', 'speed', 'thermostatMode', 'heatingSetpoint', 'coolingSetpoint', 'thermostatFanMode']
+@Field static final List CAPTURE_OFF_DROPS = ['level', 'colorTemperature', 'hue', 'saturation', 'colorMode', 'speed']
 @Field static final Map TIME_UNITS = [seconds: 1L, minutes: 60L, hours: 3600L, days: 86400L]
 @Field static final List MATH_BINARY = ['+', '-', '*', '/', '%']
 @Field static final List CONDITION_TYPES = ['all', 'any', 'not', 'deviceAttribute', 'variable', 'mode', 'timeWindow', 'triggeredBy', 'rulePaused', 'waitOutcome',
@@ -2202,6 +2207,7 @@ intent.possiblyInFlight = true
 w.runs.values().each { Map run ->
 if (run.rule == rec.id && run.epoch == oldEpoch && run.status in ['running', 'waiting']) {
 run.superseded = true
+if (run.holds) coreReleaseHolds(w, run, 'superseded', true)
 }
 }
 if (!rec.disabled) coreArmSchedules(w, rec)
@@ -2309,6 +2315,7 @@ coreSetRuleBoolean(w, target, a.value as boolean, run.id, depth)
 Closure rb = corePort(w, 'ruleBoolean'); rb([target: target, value: a.value, from: rec.id, depth: depth])
 }
 coreLog(w, 'ruleBooleanSet', [run: run.id, rule: target, value: a.value, path: path])
+coreTrackHold(w, run, doc, key, target, a.value == true)
 return
 }
 if (tgt != null) {
@@ -2337,6 +2344,7 @@ run.wait = null
 Map rec = w.rules.get(run.rule)
 rec?.running?.remove(run.id)
 coreLog(w, 'runCancelled', [run: run.id, rule: run.rule, why: why])
+coreReleaseHolds(w, run, 'cancelled: ' + why, true)
 if (((Map) run.cause)?.caller instanceof Map) coreSendAnswer(w, ((Map) run.cause).caller, [value: null, how: 'cancelled'])
 coreCancelSteps(w, run, rec)
 }
@@ -2593,7 +2601,15 @@ if (policy == 'ignore') {
 coreLog(w, 'ignored', [rule: rec.id, cause: cause.kind]); return 'ignored'
 }
 if (policy == 'restart') {
-new ArrayList(running).each { Object rid -> coreCancelRun(w, w.runs.get(rid), 'restarted') }
+new ArrayList(running).each { Object rid ->
+Map old = w.runs.get(rid)
+if (old?.holds) {
+rec.inheritHolds = ((Map) (rec.inheritHolds ?: [:])) + old.holds
+rec.inheritFrom = ((List) (rec.inheritFrom ?: [])) + ((List) (old.heldFrom ?: [])) + [old.id]
+old.holds = null
+}
+coreCancelRun(w, old, 'restarted')
+}
 }
 if (policy == 'queue') {
 int limit = (doc.queueLimit ?: 1) as int
@@ -2833,6 +2849,7 @@ if (type == 'variable') {
 String vid = coreVarId(doc.id, coreRefId(doc, node.ref))
 Closure readVariable = corePort(w, 'readVariable')
 Map cell = readVariable(vid)
+if (w.assumeTrue instanceof List && ((List) w.assumeTrue).contains(vid)) cell = [value: true]
 if (cell == null) {
 Map vref = ((Map) (doc.refs ?: [:])).get(node.ref)
 if (vref != null && vref.containsKey('initial')) cell = [value: vref.initial]
@@ -2939,6 +2956,7 @@ inFailure: false, depth: depth, startedAt: coreNow(w), steps: 0, errors: [],
 restartEpoch: coreEpoch(w), recovering: false]
 w.runs.put(rid, run)
 ((Set) rec.running).add(rid)
+if (rec.inheritHolds) { run.holds = rec.inheritHolds; run.heldFrom = rec.inheritFrom ?: []; rec.remove('inheritHolds'); rec.remove('inheritFrom') }
 coreLog(w, 'runStarted', [run: rid, rule: rec.id, epoch: rec.epoch, cause: cause.kind])
 if (cause.containsKey('input')) {
 Closure writeVariable = corePort(w, 'writeVariable')
@@ -3004,6 +3022,7 @@ if (has != null && !has.contains(at)) return
 Object v = coreRead(w, dev, at)?.value
 if (v != null) vals.put(at, v)
 }
+if (vals.switch == 'off') CAPTURE_OFF_DROPS.each { vals.remove(it) }
 kept.put(dev, vals)
 }
 rec.captured = kept
@@ -3309,6 +3328,8 @@ run.wait = null
 Map rec = w.rules.get(run.rule)
 ((Set) rec.running).remove(run.id)
 coreLog(w, 'runEnded', [run: run.id, rule: run.rule, how: how])
+boolean chosen = how in ['completed', 'exited', 'returned'] && run.inFailure != true
+coreReleaseHolds(w, run, how, !chosen)
 if (run.background == true) return
 if (((Map) run.cause)?.caller instanceof Map) coreSendAnswer(w, ((Map) run.cause).caller, [value: run.returned, how: how])
 if (run.later == null && !rec.queue.isEmpty() && (coreAdmissible(rec) || ((Map) rec.queue[0]).once == true)) {
@@ -3501,7 +3522,9 @@ return false
 }
 if (policy == 'reevaluate') {
 Map rec = w.rules.get(run.rule)
-String gate = coreGate(w, rec, true, run.cause)
+w.assumeTrue = run.holds ? ((Map) run.holds).keySet().collect { Object t -> coreVarId(t as String, PRIVATE_BOOLEAN_ID) } : null
+String gate
+try { gate = coreGate(w, rec, true, run.cause) } finally { w.remove('assumeTrue') }
 if (gate != LOGIC_TRUE) {
 coreFinish(w, run, gate == LOGIC_UNKNOWN ? 'unknownAfterRestart' : 'gateFalseAfterRestart')
 return false
@@ -3518,7 +3541,13 @@ if (run.wait.kind == 'forReply') {
 String why = (run.remove('netError') ?: "no answer within ${a.timeoutSeconds ?: NET_DEFAULT_TIMEOUT_SECONDS} seconds") as String
 run.wait = null
 run.status = 'running'
-coreFail(w, run, a.type == 'ping' ? 'PING_FAILED' : a.type == 'deviceEnabled' ? 'DEVICE_ENABLE_FAILED' : 'HTTP_FAILED', why)
+if (a.type in ['http', 'ping']) {
+String code = a.type == 'ping' ? 'PING_FAILED' : 'HTTP_FAILED'
+((List) run.errors).removeAll { Object x -> x instanceof Map && ((Map) x).carriedOn == true }
+((List) run.errors) << [code: code, message: why, at: coreNow(w), carriedOn: true]
+run.steps = 0
+coreLog(w, 'runError', [run: run.id, code: code, message: why, carriedOn: true])
+} else coreFail(w, run, 'DEVICE_ENABLE_FAILED', why)
 coreStep(w, run)
 return
 }
@@ -4044,7 +4073,7 @@ if (d == null) return [code: 'DISPATCH_DEVICE_GONE', message: "device ${dev} is 
 if (d.disabled == true) return [code: 'DISPATCH_DEVICE_DISABLED', message: "device ${dev} is disabled".toString()]
 Set caps = (d.capabilities as Set)
 List missing = ((List) (op?.requires ?: [])).findAll { !caps.contains(it) }
-if (missing) return [code: 'DISPATCH_CAPABILITY', message: "device ${dev} no longer has ${missing}".toString()]
+if (missing) return [code: 'DISPATCH_CAPABILITY', message: "device ${dev} does not have ${missing}".toString()]
 return null
 }
 Map coreOutranking(Map w, String slot, String rule) {
@@ -4605,6 +4634,61 @@ break
 }
 corePersist(w)
 }
+boolean coreReleasesIn(Object actions, Object key) {
+if (!(actions instanceof List)) return false
+return ((List) actions).any { Object o ->
+if (!(o instanceof Map) || ((Map) o).disabled == true) return false
+Map m = o
+if (m.type == 'setRuleBoolean' && m.value == true && ((List) (m.rules ?: [])).contains(key)) return true
+if (coreReleasesIn(m.then, key) || coreReleasesIn(m.otherwise, key) || coreReleasesIn(m.steps, key) || coreReleasesIn(m.actions, key)) return true
+if (m.elseIf instanceof List && ((List) m.elseIf).any { e -> e instanceof Map && coreReleasesIn(((Map) e).then, key) }) return true
+if (m.cases instanceof List && ((List) m.cases).any { e -> e instanceof Map && coreReleasesIn(((Map) e).then, key) }) return true
+return false
+}
+}
+void coreTrackHold(Map w, Map run, Map doc, Object key, String target, boolean value) {
+if (run.background == true || doc?.keepLocks == true || target == null) return
+Map holds = run.holds
+if (value) { if (holds != null) holds.remove(target); return }
+if (doc.cancelOnFalse == true && target == run.rule) return
+boolean ahead = ((List) (run.frames ?: [])).any { Object f -> Map fr = f
+coreReleasesIn(((List) (fr.list ?: [])).drop((fr.index ?: 0) as int), key) }
+if (!(ahead || coreReleasesIn(doc.onFailure, key) || coreReleasesIn(doc.onCancel, key))) return
+if (holds == null) { holds = [:]; run.holds = holds }
+holds.put(target, key as String)
+}
+void coreReleaseHolds(Map w, Map run, String why, boolean release) {
+Map holds = run.holds
+if (holds == null || holds.isEmpty()) return
+run.holds = null
+int depth = ((run.depth ?: 0) as int) + 1
+holds.each { Object target, Object key ->
+Map heir = w.runs.values().find { Object o -> Map r = o
+r.later == run.id && r.status == 'waiting' && coreReleasesIn(((Map) ((List) (r.frames ?: []))[0] ?: [:]).list, key) }
+if (heir != null) {
+Map hh = heir.holds
+if (hh == null) { hh = [:]; heir.holds = hh }
+hh.put(target, key)
+heir.heldFrom = ((List) (heir.heldFrom ?: [])) + ((List) (run.heldFrom ?: [])) + [run.id]
+coreLog(w, 'lockHanded', [run: run.id, to: heir.id, rule: target])
+return
+}
+if (!release) return
+if (w.rules.get(target) != null) {
+Map cell = corePort(w, 'readVariable')(coreVarId(target as String, PRIVATE_BOOLEAN_ID))
+List mine = ((List) (run.heldFrom ?: [])) + [run.id]
+if (cell != null && (cell.value == true || (cell.writtenBy != null && !(cell.writtenBy in mine)))) {
+coreLog(w, 'lockLeft', [run: run.id, rule: target, why: cell.value == true ? 'alreadyReleased' : 'writtenSince'])
+return
+}
+coreSetRuleBoolean(w, target as String, true, run.id, depth)
+}
+else if (((Map) w.port).containsKey('ruleBoolean')) {
+Closure rb = corePort(w, 'ruleBoolean'); rb([target: target, value: true, from: run.rule, depth: depth, onlyIfLockedBy: run.rule])
+}
+coreLog(w, 'lockReleased', [run: run.id, rule: target, why: why])
+}
+}
 void coreSetRuleBoolean(Map w, String ruleId, boolean value, Object by, int depth) {
 String vid = coreVarId(ruleId, PRIVATE_BOOLEAN_ID)
 Object before = coreVariableBefore(w, vid, [initial: true])
@@ -5119,7 +5203,7 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final String SHADOW_DONE_EVENT = 'haiShadowDone'
 @Field static final int SHADOW_RUNS = 20
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = 'b2847c210710c4ff'
+@Field static final String RT_CHILD_BUILD = '3e1ae15252395c2f'
 @Field static final long RT_GRACE_MS = 30000L
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
@@ -5517,7 +5601,15 @@ if (rec == null || rec.id != target) return null
 Map w = ctx.w
 String from = (call?.from ?: 'another rule') as String
 switch (call?.op) {
-case 'setBoolean': coreSetRuleBoolean(w, target, call.value == true, from, rtCallDepth(call.depth)); break
+case 'setBoolean':
+if (call.onlyIfLockedBy != null) {
+Map cell = corePort(w, 'readVariable')(coreVarId(target, PRIVATE_BOOLEAN_ID))
+if (cell == null || cell.value != false || cell.writtenBy != call.onlyIfLockedBy) {
+rtNote(ctx, 'lockLeft', [from: from, why: cell?.value == false ? 'writtenSince' : 'notLocked'])
+break
+}
+}
+coreSetRuleBoolean(w, target, call.value == true, from, rtCallDepth(call.depth)); break
 case 'pause': corePause(w, target); break
 case 'resume': coreResume(w, target); break
 case 'cancelTimers': coreCancelRuns(w, target); break
@@ -6029,7 +6121,8 @@ rtDropRow(ctx, "${token}${RT_FRESH_SUFFIX}".toString())
 dispatch : { Map effect -> rtSend(ctx, effect) },
 dispatchNow : { Map effect -> rtSendNow(ctx, effect) },
 invoke : { Map call -> rtCall(plat, 'announceInvoke', call) },
-ruleBoolean : { Map call -> rtCall(plat, 'announceControl', [target: call.target, op: 'setBoolean', value: call.value, from: call.from, depth: call.depth]) },
+ruleBoolean : { Map call -> rtCall(plat, 'announceControl', [target: call.target, op: 'setBoolean', value: call.value, from: call.from, depth: call.depth,
+onlyIfLockedBy: call.onlyIfLockedBy]) },
 controlRule : { Map call -> rtCall(plat, 'announceControl', call) },
 rulePaused : { Map call -> rtCall(plat, 'announcePaused', call) },
 log : { Map line -> rtCall(plat, 'log', line) },
