@@ -68,7 +68,7 @@ path('/endpoint/rules/:id/:op/:value') { action: [GET: 'endpointRuleGet', POST: 
 path('/endpoint/variables/:name/:value') { action: [GET: 'endpointVariableGet', POST: 'endpointVariablePost'] }
 }
 @Field static final String HAI_ENVIRONMENT = 'PRODUCTION'
-@Field static final String HAI_COMMUNITY_URL = ''
+@Field static final String HAI_COMMUNITY_URL = 'https://community.hubitat.com/t/release-hai-engine-automation-rules-in-plain-words-with-a-browser-editor/167631'
 @Field static final String AM_REPO_URL = 'https://github.com/GordonThelander/hubitat-automation-map'
 @Field static final String HAI_DOCS_URL = 'https://github.com/GordonThelander/HAI-Engine/blob/main/docs'
 @Field static final String HAI_ISSUES_URL = 'https://github.com/GordonThelander/HAI-Engine/issues/new/choose'
