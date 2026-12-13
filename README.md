@@ -25,7 +25,7 @@ Leave **Configure the installed package after installation completes** switched 
 
 ## Help
 
-Ask in the [community thread](https://community.hubitat.com/t/release-hubitat-automation-map/165524), use **More → Report a problem or give feedback** in the editor, or open an issue here. Report security problems privately, as [SECURITY.md](SECURITY.md) explains.
+Ask in the [community thread](https://community.hubitat.com/t/release-hai-engine-automation-rules-in-plain-words-with-a-browser-editor/167631), use **More → Report a problem or give feedback** in the editor, or open an issue here. Report security problems privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## Licence
 
