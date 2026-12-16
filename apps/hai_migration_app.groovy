@@ -1615,10 +1615,6 @@ contains: 'does not contain', matches: 'does not match', isEmpty: 'is not empty'
 zigbeeOn: 'Zigbee coming on', zwaveCrashed: 'a Z-Wave crash', sunrise: 'sunrise', sunset: 'sunset', sunriseTime: 'a new sunrise time',
 sunsetTime: 'a new sunset time', lowMemory: 'low memory']
 String rArticle(String w) { return (w ?: '') ==~ /(?i)^[aeiou].*/ ? 'an' : 'a' }
-String rPassed(Object seconds) {
-String s = rSeconds(seconds)
-return "${s} ${s.startsWith('1 ') ? 'has' : 'have'} passed".toString()
-}
 String rWhose(Map doc, Object key, Object attribute) {
 Map ref = ((Map) (doc.refs ?: [:])).get(key)
 if (attribute == null) return "${rName(doc, key)} (no reading chosen)".toString()
@@ -1797,7 +1793,7 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
-return "${below ? 'less than' : 'at least'} ${rPassed(c.seconds)} since ${rSinceWhat(doc, c)}${rNowBracket(doc, c)}".toString()
+return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
@@ -1826,8 +1822,7 @@ case 'rulePaused':
 return "the rule ${rName(doc, c.ref)} is ${(c.value == false) != neg ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 if (neg) return null
-return (c.value == 'timeout' ? 'the wait before this step gave up'
-: 'the wait before this step ended on what it was waiting for')
+return (c.value == 'timeout' ? 'wait timed out' : 'wait came in time')
 case 'hsmStatus':
 return "HSM's status ${neg ? 'is not' : 'is'} ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
@@ -1920,7 +1915,8 @@ boolean several = triggers.findAll { it instanceof Map && ((Map) it).kind == 'bu
 return "Button ${t.number} ${verb}${several ? ' on ' + rName(doc, t.ref) : ''}".toString()
 }
 Map bare = new LinkedHashMap(t); bare.remove('condition')
-return renderTrigger(doc, bare)
+String said = renderTrigger(doc, bare)
+return said.startsWith('it is ') ? said.substring(6) : said
 }
 @Field static final String RENDER_NOW = '_now'
 Map rNowCtx(Map doc) { Object c = doc?.get(RENDER_NOW); return c instanceof Map ? c : null }
@@ -3323,12 +3319,16 @@ out.put(id as String, (i < names.size() ? names[i] as String : null) ?: (id as S
 ((List) (detailRule.conditions ?: [])).each(take)
 ((List) (detailRule.actions ?: [])).each { Object o ->
 Map ops = (((Map) o).operands ?: [:])
+List holders = [ops] + ((ops.events instanceof List) ? ((List) ops.events).findAll { it instanceof Map } : [])
+holders.each { Object hold ->
+Map hm = hold
 ['devices', 'notify', 'speak'].each { String key ->
-if (!(ops[key] instanceof List)) return
-((List) ops[key]).each { Object d ->
+if (!(hm[key] instanceof List)) return
+((List) hm[key]).each { Object d ->
 if (!(d instanceof Map)) return
 String id = ((Map) d).id as String
 if (id != null) out.put(id, (((Map) d).name as String) ?: id)
+}
 }
 }
 }
@@ -5645,6 +5645,15 @@ return rmNo('RM_ACT_LEVEL_RANGE', "HAI takes a level from 0 to 100, and this act
 }
 args << ops.level
 }
+if (ops.fadeSeconds != null) {
+if (!(ops.fadeSeconds instanceof Number) || ((Number) ops.fadeSeconds) < 0 || ((Number) ops.fadeSeconds) > 3600) {
+return rmNo('RM_ACT_FADE_RANGE', "HAI takes a fade from 0 to 3600 seconds, and this action stores '${ops.fadeSeconds}'.".toString())
+}
+if (!(ops.level instanceof Number)) {
+return rmNo('RM_ACT_FADE', 'This colour temperature has a fade but no level, and HAI sends the fade after the level.')
+}
+args << ops.fadeSeconds
+}
 return [ok: true, steps: [[type: 'command', refs: got.refs, command: 'setColorTemperature', args: args]]]
 }
 Map rmActVolume(Map ops) {
@@ -6005,7 +6014,7 @@ if (r.ok != true) return r
 ((List) r.triggers).each { Object ev ->
 if (((Map) ev).kind == 'deviceAttribute') ((Map) ev).discipline = 'event'
 }
-built.addAll((List) r.triggers)
+built.addAll(rmWaitAllStays((List) r.triggers))
 }
 Map step = [type: 'wait', waitKind: 'forEvents', events: built]
 Integer secs = ops.waitSeconds == null ? null : (ops.waitSeconds as Integer)
@@ -6017,6 +6026,16 @@ if (events.size() > 1 || built.size() > 1) {
 step.match = 'any'
 }
 return [ok: true, steps: [step]]
+}
+List rmWaitAllStays(List evs) {
+if (evs.size() < 2 || !evs.every { Object o -> o instanceof Map && ((Map) o).kind == 'duration' && ((Map) o).condition instanceof Map }) return evs
+Map first = evs[0]
+Map every = first.condition
+if (every.match != 'all' || every.op == null || !every.containsKey('value') ||
+!evs.every { Object o -> ((Map) o).condition == every && ((Map) o).seconds == first.seconds }) return evs
+List refs = evs.collect { ((Map) ((Map) it).predicate).ref }
+if (!(refs as Set).equals(((List) every.refs) as Set)) return evs
+return [[kind: 'duration', seconds: first.seconds, predicate: new LinkedHashMap(every)]]
 }
 Map rmActWaitRule(Map act, Map byGroup, Map groupRefused) {
 Map got = rmBranchCondition(act, byGroup, groupRefused)

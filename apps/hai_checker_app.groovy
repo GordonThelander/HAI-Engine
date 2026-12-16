@@ -2637,6 +2637,7 @@ Map triggerOn = [:]
 if (!(t instanceof Map)) return
 Map trig = t
 if (!trig.attribute) return
+if (trig.eventType == 'physical') return
 List trefs = (trig.ref != null ? [trig.ref] : []) + (trig.refs instanceof List ? trig.refs : [])
 boolean exact = trig.value != null && (trig.op == null || trig.op in ['is', 'equals', 'changesTo'])
 trefs.each { Object k ->
@@ -2665,6 +2666,7 @@ vWarn(r, 'BEHAVIOUR_SELF_RETRIGGER', path,
 }
 }
 }
+vCheckSkippableOff(r, doc)
 boolean repeats = false, stops = false
 vWalkActions(r, doc) { Map a, String path -> if (a.type == 'repeat') repeats = true; if (a.type == 'stopRepeat') stops = true }
 boolean waitsOut = (doc.rerunPolicy ?: 'restart') in ['ignore', 'queue']
@@ -2704,6 +2706,79 @@ vWarn(r, 'FLASH_ENDLESS', path, 'nothing in this rule stops this flashing; it go
 if (doc.actions instanceof List) vOverlaps(r, doc.actions, 'actions', [:])
 if (doc.onFailure instanceof List) vOverlaps(r, doc.onFailure, 'onFailure', [:])
 if (doc.onCancel instanceof List) vOverlaps(r, doc.onCancel, 'onCancel', [:])
+}
+void vCheckSkippableOff(Map r, Map doc) {
+String errors = (doc.errorPolicy ?: 'stopRun') as String
+String ifUnknown = (doc.ifUnknown ?: 'stop') as String
+Map firstOn = [:]
+Map lastOff = [:]
+int seq = 0
+Closure latest = { Map x, Map y -> x == null ? y : y == null ? x : ((y.at as int) > (x.at as int) ? y : x) }
+Closure walk
+walk = { Object list, String base, Map entry ->
+Map ends = null
+if (!(list instanceof List)) return ends
+((List) list).eachWithIndex { Object o, int i ->
+if (!(o instanceof Map) || ((Map) o).disabled == true) return
+Map a = o
+String path = "${base}.${i}".toString()
+int at = ++seq
+Map risk = latest(entry, ends)
+Map here = a.condition instanceof Map && vCanBeUnknown(a.condition) ? [kind: 'unread', at: at] : null
+if (a.type == 'command' && a.command instanceof String) {
+String eff = vSwitchEffect(a)
+List keys = (a.ref != null ? [a.ref] : []) + (a.refs instanceof List ? a.refs : [])
+keys.each { Object k ->
+if (eff == 'on' && !firstOn.containsKey(k)) firstOn.put(k, at)
+else if (eff == 'off' && firstOn.containsKey(k)) lastOff.put(k, [path: path, risk: risk])
+}
+} else if (a.type == 'wait' && a.waitKind != 'delay' && a.timeoutSeconds != null && (a.onTimeout ?: 'stopRun') == 'stopRun') {
+ends = latest(ends, [kind: 'wait', at: at])
+} else if (a.type == 'if') {
+List conds = [a.condition] + ((List) (a.elseIf ?: [])).collect { it instanceof Map ? ((Map) it).condition : null }
+boolean anyUnread = conds.any { it instanceof Map && vCanBeUnknown(it) }
+Map unread = anyUnread ? [kind: 'unread', at: at] : null
+Map inside = walk(a.then, "${path}.then".toString(), latest(risk, here))
+((List) (a.elseIf ?: [])).eachWithIndex { Object e, int j ->
+boolean any = conds.take(j + 2).any { it instanceof Map && vCanBeUnknown(it) }
+Map got = e instanceof Map ? walk(((Map) e).then, "${path}.elseIf.${j}.then".toString(), latest(risk, any ? unread : null)) : null
+inside = latest(inside, got)
+}
+inside = latest(inside, walk(a.otherwise, "${path}.otherwise".toString(), latest(risk, ifUnknown != 'otherwise' ? unread : null)))
+ends = latest(ends, latest(inside, ifUnknown == 'stop' && errors == 'stopRun' ? unread : null))
+} else if (a.type == 'repeat') {
+Map got = walk(a.steps, "${path}.steps".toString(), latest(risk, here))
+ends = latest(ends, latest(got, errors == 'stopRun' && here != null ? [kind: 'unread', at: seq] : null))
+} else if (a.type == 'byMode' && a.cases instanceof List) {
+((List) a.cases).eachWithIndex { Object c, int j ->
+if (c instanceof Map) ends = latest(ends, walk(((Map) c).then, "${path}.cases.${j}.then".toString(), risk))
+}
+ends = latest(ends, walk(a.otherwise, "${path}.otherwise".toString(), risk))
+} else if (a.type == 'later') {
+walk(a.actions, "${path}.actions".toString(), risk)
+}
+}
+return ends
+}
+walk(doc.actions, 'actions', null)
+Map refs = doc.refs instanceof Map ? doc.refs : [:]
+lastOff.each { Object k, Object v ->
+Map off = v
+Map risk = off.risk
+if (risk == null || (risk.at as int) <= (firstOn.get(k) as int)) return
+String name = (((Map) (refs.get(k) ?: [:])).name ?: k) as String
+vWarn(r, 'BEHAVIOUR_SKIPPABLE_OFF', off.path as String, risk.kind == 'wait'
+? "${name} can stay on: a wait before this Off ends the run when it times out".toString()
+: "${name} can stay on: an unreadable device or variable in an IF or repeat skips this Off".toString())
+}
+}
+boolean vCanBeUnknown(Object c) {
+if (!(c instanceof Map)) return false
+Map m = c
+if (m.type in ['deviceAttribute', 'variable']) return m.unknownAs == null
+if (m.of instanceof List) return ((List) m.of).any { vCanBeUnknown(it) }
+if (m.of instanceof Map) return vCanBeUnknown(m.of)
+return false
 }
 String vSwitchEffect(Map a) {
 String c = a.command as String
@@ -2950,6 +3025,7 @@ if (a.type == 'repeat') vWalkConditions(r, a.condition, "${p}.condition".toStrin
 if (a.type == 'wait' && a.waitKind == 'forEvents' && a.events instanceof List) {
 ((List) a.events).eachWithIndex { Object e, int i ->
 if (e instanceof Map && ((Map) e).kind == 'duration') vWalkConditions(r, ((Map) e).predicate, "${p}.events.${i}.predicate".toString(), visit)
+if (e instanceof Map) vWalkConditions(r, ((Map) e).condition, "${p}.events.${i}.condition".toString(), visit)
 }
 }
 }
@@ -3359,14 +3435,14 @@ else coreWake(w, run, held.token as String, held.why as String)
 coreAnnouncePaused(w, ruleId, false)
 corePersist(w)
 }
-void coreCancelRuns(Map w, String ruleId, Object exceptRun = null) {
+void coreCancelRuns(Map w, String ruleId, Object exceptRun = null, String why = 'timersCancelled') {
 Map rec = w.rules.get(ruleId)
 if (rec == null) return
 rec.queue.clear()
 new ArrayList(w.runs.values()).each { Map run ->
-if (run.rule == ruleId && run.id != exceptRun && run.status in ['running', 'waiting'] && run.inCancel != true) coreCancelRun(w, run, 'timersCancelled')
+if (run.rule == ruleId && run.id != exceptRun && run.status in ['running', 'waiting'] && run.inCancel != true) coreCancelRun(w, run, why)
 }
-coreLog(w, 'timersCancelled', [rule: ruleId])
+coreLog(w, 'timersCancelled', [rule: ruleId, why: why])
 corePersist(w)
 }
 void coreRuleControl(Map w, Map run, Map rec, Map doc, Map a, String path) {
@@ -3433,8 +3509,9 @@ rec?.running?.remove(run.id)
 coreLog(w, 'runCancelled', [run: run.id, rule: run.rule, why: why])
 coreReleaseHolds(w, run, 'cancelled: ' + why, true)
 if (((Map) run.cause)?.caller instanceof Map) coreSendAnswer(w, ((Map) run.cause).caller, [value: null, how: 'cancelled'])
-coreCancelSteps(w, run, rec)
+if (why in CORE_CANCEL_STEP_REASONS) coreCancelSteps(w, run, rec)
 }
+@Field static final List CORE_CANCEL_STEP_REASONS = ['requiredFalse', 'timersCancelled']
 void coreCancelSteps(Map w, Map run, Map rec) {
 if (run.background == true || run.inCancel == true) return
 List steps = (((Map) rec?.doc)?.onCancel ?: [])
@@ -3757,7 +3834,7 @@ Map doc = rec.doc
 if (doc.requiredExpression == null || doc.cancelOnFalse != true || ((Set) rec.running).isEmpty()) return false
 if (coreRequired(w, rec, null) == LOGIC_TRUE) return false
 coreLog(w, 'requiredFalse', [rule: rec.id])
-coreCancelRuns(w, rec.id as String)
+coreCancelRuns(w, rec.id as String, null, 'requiredFalse')
 return true
 }
 String coreGate(Map w, Map rec, boolean needFresh, Map cause) {
@@ -4420,20 +4497,23 @@ if (a.waitKind == 'until') { coreWaitStay(w, run, doc, 'p', a.predicate, a.stays
 Map ev = eo
 if (ev.disabled == true || run.wait?.token != pending.token) return
 if (ev.kind == 'duration') coreWaitStay(w, run, doc, i.toString(), ev.predicate, ev.seconds as long)
-if (ev.kind != 'schedule') return
+if (ev.kind == 'schedule') coreWaitArmSchedule(w, run, doc, ev, i)
+}
+}
+void coreWaitArmSchedule(Map w, Map run, Map doc, Map ev, int i) {
+Map pending = run.wait
 LocalDateTime next = coreNextScheduled(w, doc, ev, coreLocal(w, coreNow(w)).toLocalDateTime())
 Map occ = next == null ? null : timeResolveOccurrence(next, coreZone(w))
 if (occ == null || occ.status == TIME_UNRESOLVABLE) return
 coreSchedule(w, [at: ((ZonedDateTime) occ.instant).toInstant().toEpochMilli(), kind: 'waitEvent', run: run.id,
 token: "${pending.token}.e${i}".toString(), wait: pending.token, key: i.toString(), epoch: run.epoch])
 }
-}
 void coreWaitStay(Map w, Map run, Map doc, String key, Map predicate, long seconds) {
 Map pending = run.wait
 Map stays = pending.stays
 Map st = stays.get(key)
 Map out = logicEvaluate(predicate) { Map node, String p -> coreLeaf(w, doc, node, true, run.cause) }
-if (out.value != LOGIC_TRUE) {
+if (out.value != LOGIC_TRUE || (coreWaitEventHeard(run, doc, key) && !coreWaitEventGate(w, run, key, true))) {
 if (st != null) {
 stays.remove(key)
 Closure cancel = corePort(w, 'cancel')
@@ -4461,7 +4541,28 @@ Map predicate = (ev == null ? a.predicate : ev.predicate)
 long seconds = (ev == null ? a.staysSeconds : ev.seconds) as long
 Map out = logicEvaluate(predicate) { Map node, String p -> coreLeaf(w, doc, node, true, run.cause) }
 if ((st.restartEpoch as int) != coreEpoch(w) || out.value != LOGIC_TRUE) { coreWaitStay(w, run, doc, t.key as String, predicate, seconds); return }
+if (!coreWaitEventGate(w, run, t.key as String)) {
+if (coreWaitEventHeard(run, doc, t.key as String)) coreWaitStay(w, run, doc, t.key as String, predicate, seconds)
+return
+}
 coreWaitSeen(w, run, t.key as String, null)
+}
+boolean coreWaitEventHeard(Map run, Map doc, String key) {
+if (key == null || key == 'p' || !key.isInteger()) return false
+Map a = ((Map) run.wait)?.action
+Map ev = a?.events instanceof List ? ((List) a.events)[key as int] : null
+return ev?.condition instanceof Map && coreConditionHeard(doc, ev.condition)
+}
+boolean coreWaitEventGate(Map w, Map run, String key, boolean quiet = false) {
+if (key == null || key == 'p') return true
+Map a = ((Map) run.wait)?.action
+Map ev = a?.events instanceof List && key.isInteger() ? ((List) a.events)[key as int] : null
+if (ev?.condition == null) return true
+Map doc = ((Map) w.rules.get(run.rule)).doc
+Map out = logicEvaluate((Map) ev.condition) { Map node, String p -> coreLeaf(w, doc, node, run.recovering == true, run.cause, run) }
+if (out.value == LOGIC_TRUE) return true
+if (!quiet) coreLog(w, 'waitEventGated', [run: run.id, key: key, value: out.value])
+return false
 }
 void coreWaitSeen(Map w, Map run, String key, Map said) {
 Map pending = run.wait
@@ -4502,7 +4603,7 @@ coreWake(w, run, (String) pending.token, 'event')
 Map ev = eo
 if (run.wait?.token != pending.token || ev.disabled == true) return
 if (ev.kind == 'duration') coreWaitStay(w, run, doc, i.toString(), ev.predicate, ev.seconds as long)
-else if (ev.kind != 'schedule' && coreTriggerMatches(w, rec, ev, -1, adm)) coreWaitSeen(w, run, i.toString(), coreEventSaid(event, [kind: event.kind]))
+else if (ev.kind != 'schedule' && coreTriggerMatches(w, rec, ev, -1, adm) && coreWaitEventGate(w, run, i.toString())) coreWaitSeen(w, run, i.toString(), coreEventSaid(event, [kind: event.kind]))
 }
 } else if (pending.kind == 'until' && a.staysSeconds != null) {
 coreWaitStay(w, run, doc, 'p', a.predicate, a.staysSeconds as long)
@@ -5364,7 +5465,8 @@ return
 }
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, doc, node, true) }
 String v = out.value as String
-if (v == LOGIC_TRUE) {
+boolean condOk = v != LOGIC_TRUE || coreDurationCondition(w, doc, trig)
+if (v == LOGIC_TRUE && condOk) {
 if (iv == null) coreDurationArm(w, rec, trig, ti)
 else coreArmFreshness(w, rec, trig.predicate, ti, iv)
 return
@@ -5373,14 +5475,31 @@ if (iv != null) {
 coreLog(w, v == LOGIC_UNKNOWN ? 'continuityBroken' : 'durationCancelled', [rule: rec.id, trigger: ti])
 }
 durations.remove(ti.toString())
-((Map) rec.durations).remove("fired:${ti}".toString())
+if (v != LOGIC_TRUE) ((Map) rec.durations).remove("fired:${ti}".toString())
+}
+boolean coreDurationCondition(Map w, Map doc, Map trig) {
+if (!(trig.condition instanceof Map) || !coreConditionHeard(doc, trig.condition)) return true
+return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeaf(w, doc, node, false) }.value == LOGIC_TRUE
+}
+boolean coreConditionHeard(Map doc, Map node) {
+if (node == null) return true
+if (node.of instanceof List) return ((List) node.of).every { it instanceof Map && coreConditionHeard(doc, it) }
+if (node.of instanceof Map) return coreConditionHeard(doc, node.of)
+if (node.value instanceof Map) return false
+if (node.type == 'deviceAttribute') return node.attribute != null && (node.ref != null || node.refs instanceof List)
+if (node.type == 'hsmStatus') return true
+if (node.type == 'variable') {
+Map ref = ((Map) (doc.refs ?: [:])).get(node.ref)
+return ref?.scope == 'hub' || (ref?.id as String)?.startsWith(HUB_VARIABLE_PREFIX)
+}
+return false
 }
 void coreDurationArm(Map w, Map rec, Map trig, int ti) {
 Map doc = rec.doc
 if (trig.disabled == true) return
 if (((Map) rec.durations).containsKey("fired:${ti}".toString())) return
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, doc, node, true) }
-if (out.value != LOGIC_TRUE) return
+if (out.value != LOGIC_TRUE || !coreDurationCondition(w, doc, trig)) return
 if (doc.requiredExpression != null && coreRequired(w, rec, null) != LOGIC_TRUE) return
 String token = coreNewToken(w)
 long deadline = coreNow(w) + ((trig.seconds as long) * 1000L)
@@ -5475,6 +5594,7 @@ if (iv == null || iv.token != timer.token) return
 Map trig = ((List) rec.doc.triggers)[timer.trigger as int]
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, rec.doc, node, true) }
 ((Map) rec.durations).remove(timer.trigger?.toString())
+if (out.value == LOGIC_TRUE && !coreDurationCondition(w, rec.doc, trig)) out = [value: LOGIC_FALSE]
 if (out.value != LOGIC_TRUE) {
 coreLog(w, 'durationLapsed', [rule: rec.id, value: out.value]); return
 }
@@ -5543,9 +5663,8 @@ List coreTimeSinceKeys(Map rec) {
 Map doc = rec.doc
 if (rec.tsKeysFor == doc.hashCode()) return rec.tsKeys
 List keys = []
-List stack = [doc.conditions]
-((List) (doc.actions ?: [])).each { stack << it }
-((List) (doc.onFailure ?: [])).each { stack << it }
+List stack = []
+doc.each { Object k, Object v -> if (k != 'refs' && (v instanceof Map || v instanceof List)) stack << v }
 while (!stack.isEmpty()) {
 Object o = stack.pop()
 if (o instanceof List) { stack.addAll((List) o); continue }
@@ -5612,7 +5731,13 @@ case 'waitStay':
 Map run = w.runs.get(t.run)
 if (run == null || run.status != 'waiting' || run.wait?.token != t.wait || !coreRunLive(w, run)) break
 if (t.kind == 'waitStay') coreWaitStayDue(w, run, t)
-else coreWaitSeen(w, run, t.key as String, null)
+else if (coreWaitEventGate(w, run, t.key as String)) coreWaitSeen(w, run, t.key as String, null)
+else {
+if (run.status == 'waiting' && run.wait?.token == t.wait && (t.key as String).isInteger()) {
+Map wev = ((List) ((Map) ((Map) run.wait).action).events)[t.key as int]
+if (wev?.kind == 'schedule') coreWaitArmSchedule(w, run, ((Map) w.rules.get(run.rule)).doc, wev, t.key as int)
+}
+}
 break
 case 'verify':
 coreVerify(w, t)
@@ -6534,12 +6659,15 @@ return result
 }
 @Field static final List RENDER_COLOURS = [['red', 0], ['orange', 8], ['yellow', 17], ['green', 33],
 ['cyan', 50], ['blue', 67], ['purple', 75], ['pink', 92]]
-String rColourWords(List args) {
+String rColourWords(List args, Map doc = null) {
 if (!args) { return '?' }
-if (args[0] instanceof Map) { Map c = args[0]; args = [c.hue, c.saturation, c.level].findAll { it != null } }
+if (args[0] instanceof Map && ((Map) args[0]).ref == null) { Map c = args[0]; args = [c.hue, c.saturation, c.level] }
+Object lv = args.size() > 2 ? args[2] : null
+String lvVar = lv instanceof Map && ((Map) lv).ref != null ? (doc != null ? rName(doc, ((Map) lv).ref) : (((Map) lv).ref as String)) : null
 BigDecimal hue = (args[0] instanceof Number) ? ((Number) args[0]) as BigDecimal : 0G
 BigDecimal sat = (args.size() > 1 && args[1] instanceof Number) ? ((Number) args[1]) as BigDecimal : 100G
-BigDecimal lvl = (args.size() > 2 && args[2] instanceof Number) ? ((Number) args[2]) as BigDecimal : 100G
+boolean stored = args.size() > 2 && args[2] instanceof Number
+BigDecimal lvl = stored ? ((Number) args[2]) as BigDecimal : 100G
 String name
 if (lvl <= 0G) {
 name = 'off'
@@ -6555,7 +6683,8 @@ if (d < bestD) { bestD = d; best = (String) p[0] }
 }
 name = sat < 45G ? ('pale ' + best) : best
 }
-if (lvl > 0G && lvl < 100G) { name = name + ', ' + Math.round(lvl as double) + '% bright' }
+if (stored && lvl > 0G) { name = name + ', level ' + Math.round(lvl as double) }
+if (lvVar != null) name = name + ', level ' + lvVar
 return name
 }
 @Field static final Map RENDER_COMMANDS = [
@@ -6742,9 +6871,11 @@ String op = (t.op ?: 'is') == 'is' ? '' : ((RENDER_OPS[t.op] ?: t.op) as String)
 return "${who} ${all ? 'report' : 'reports'} ${rAttr(t.attribute)} ${op}${rUnitSaid(t.attribute, t.value)}${disc}".toString()
 }
 String rWaitEvents(Map doc, Map a) {
-List evs = ((List) (a.events ?: [])).findAll { !(it instanceof Map && ((Map) it).disabled == true) }.collect { renderTrigger(doc, it) }
-if (evs.size() == 1) return "until ${evs[0]}".toString()
-return "${a.match == 'all' ? 'until all of these have happened, each at least once' : 'for any of these'}: ${evs.join('; ')}".toString()
+List live = ((List) (a.events ?: [])).findAll { !(it instanceof Map && ((Map) it).disabled == true) }
+Closure modeShort = { Map e -> e.kind == 'mode' && e.to && e.condition == null }
+List evs = live.collect { Map e = it; modeShort(e) ? "mode ${((List) e.to).join(' or ')}".toString() : renderTrigger(doc, e) }
+if (evs.size() == 1) return modeShort((Map) live[0]) ? " ${evs[0]}".toString() : ": ${evs[0]}".toString()
+return " ${a.match == 'all' ? 'all' : 'any'} of: ${evs.join('; ')}".toString()
 }
 @Field static final Map RENDER_NOT_OPS = [
 is: 'is not', isNot: 'is', above: 'is not above', below: 'is not below', atLeast: 'is not at least', atMost: 'is not at most',
@@ -6754,10 +6885,6 @@ contains: 'does not contain', matches: 'does not match', isEmpty: 'is not empty'
 zigbeeOn: 'Zigbee coming on', zwaveCrashed: 'a Z-Wave crash', sunrise: 'sunrise', sunset: 'sunset', sunriseTime: 'a new sunrise time',
 sunsetTime: 'a new sunset time', lowMemory: 'low memory']
 String rArticle(String w) { return (w ?: '') ==~ /(?i)^[aeiou].*/ ? 'an' : 'a' }
-String rPassed(Object seconds) {
-String s = rSeconds(seconds)
-return "${s} ${s.startsWith('1 ') ? 'has' : 'have'} passed".toString()
-}
 String rWhose(Map doc, Object key, Object attribute) {
 Map ref = ((Map) (doc.refs ?: [:])).get(key)
 if (attribute == null) return "${rName(doc, key)} (no reading chosen)".toString()
@@ -6787,7 +6914,7 @@ return "${cmd}${args ? ' ' + args.collect { it == null ? '?' : it }.join(', ') :
 String rRules(Map doc, Object keys) {
 List names = ((List) (keys instanceof List ? keys : [])).collect { Object k ->
 Map ref = ((Map) (doc.refs ?: [:])).get(k)
-ref?.kind == 'self' ? 'this rule' : ref?.kind == 'rmRule' ? "Rule Machine rule ${ref.name ?: ref.id}".toString() : rName(doc, k)
+ref?.kind == 'self' ? 'this rule' : ref?.kind == 'rmRule' ? "${ref.name ?: ref.id}".toString() : rName(doc, k)
 }
 return names.isEmpty() ? '(no rule chosen)' : names.size() == 1 ? names[0] : names[0..-2].join(', ') + ' and ' + names[-1]
 }
@@ -6814,15 +6941,10 @@ return "Set ${who} to follow the device that started the run: ${a.attribute == '
 }
 String renderRepeatHead(Map doc, Map a, boolean rm = false) {
 String every = a.everySeconds != null ? "every ${rSeconds(a.everySeconds)}" : ''
-if (a.repeatKind == 'every') return "${rm ? 'REPEAT' : 'Repeat'} ${every}, ${a.times != null ? a.times + ' times' : 'until stopped'}".toString()
+if (a.repeatKind == 'every') return "Repeat ${every}, ${a.times != null ? a.times + ' times' : 'until stopped'}".toString()
 String cond = renderCondition(doc, a.condition)
-if (rm) {
-String head = a.repeatKind == 'while' ? "REPEAT WHILE ${rBracketed(cond)} (checked before each pass)" : "REPEAT UNTIL ${rBracketed(cond)} (checked before each pass after the first)"
-return "${head}${every ? ', ' + every : ''}; if it cannot be checked, the rule's error handling applies".toString()
-}
-cond = rUnbracketed(cond)
-String when = a.repeatKind == 'while' ? "while ${cond} (checked before each pass)" : "until ${cond} (checked before each pass after the first)"
-return "Repeat ${every ? every + ' ' : ''}${when}; if it cannot be checked, the rule's error handling applies".toString()
+if (rm) return "${a.repeatKind == 'while' ? 'Repeat While' : 'Repeat Until'} ${rBracketed(cond)}${every ? ' ' + every : ''}".toString()
+return "Repeat ${every ? every + ' ' : ''}${a.repeatKind == 'while' ? 'while' : 'until'} ${rUnbracketed(cond)}".toString()
 }
 String rSeconds(Object s) {
 long n = (s as long)
@@ -7052,7 +7174,7 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
-return "${below ? 'less than' : 'at least'} ${rPassed(c.seconds)} since ${rSinceWhat(doc, c)}${rNowBracket(doc, c)}".toString()
+return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
@@ -7081,8 +7203,7 @@ case 'rulePaused':
 return "the rule ${rName(doc, c.ref)} is ${(c.value == false) != neg ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 if (neg) return null
-return (c.value == 'timeout' ? 'the wait before this step gave up'
-: 'the wait before this step ended on what it was waiting for')
+return (c.value == 'timeout' ? 'wait timed out' : 'wait came in time')
 case 'hsmStatus':
 return "HSM's status ${neg ? 'is not' : 'is'} ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
@@ -7175,7 +7296,8 @@ boolean several = triggers.findAll { it instanceof Map && ((Map) it).kind == 'bu
 return "Button ${t.number} ${verb}${several ? ' on ' + rName(doc, t.ref) : ''}".toString()
 }
 Map bare = new LinkedHashMap(t); bare.remove('condition')
-return renderTrigger(doc, bare)
+String said = renderTrigger(doc, bare)
+return said.startsWith('it is ') ? said.substring(6) : said
 }
 List renderActions(Map doc, List actions, String indent = '', boolean rm = false, Map once = null) {
 List out = []
@@ -7205,7 +7327,7 @@ String verb = [push: 'push', hold: 'hold', doubleTap: 'double tap', release: 're
 line = "${verb} button ${args ? args[0] : '?'} on ${who}".toString()
 }
 else if (a.command == 'playSound') line = String.format(tmpl, args ? args[0] : '?', who)
-else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(args))
+else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(rawArgs, doc))
 else line = String.format(tmpl, ([who] + (wanted > 1 ? [args ? args[0] : '?'] : [])) as Object[])
 if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += rawArgs[1] instanceof Map ? " at ${args[1]} (as %)" : " at ${args[1]}%"
 if (a.command == 'flash' && args) line += ", every ${args[0]} ms"
@@ -7229,21 +7351,17 @@ case 'wait':
 if (a.waitKind == 'delay') {
 out << "${n}Wait ${rDelay(doc, a)}${rCancelable(a)}${rRestartOnce(a, once)}".toString()
 } else {
+String upTo = a.timeoutSeconds == null ? '' : " up to ${a.timeoutSeconds instanceof Map ? 'a time from ' + rName(doc, ((Map) a.timeoutSeconds).ref) : rSeconds(a.timeoutSeconds)}"
+String orElse = a.timeoutSeconds == null ? '' : [continue: '', failurePath: ', else fail'].get(a.onTimeout ?: 'stopRun', ', else stop')
+String lead = "${n}Wait${upTo}${orElse}${orElse ? ',' : ''}"
+if (a.waitKind == 'forEvents') {
+out << "${lead} for${rWaitEvents(doc, a)}${rRestartOnce(a, once)}".toString()
+break
+}
 String what = a.waitKind == 'until'
 ? "until ${a.staysSeconds != null ? rStays(doc, (Map) a.predicate, a.staysSeconds) : rUnbracketed(renderCondition(doc, (Map) a.predicate))}"
-: a.waitKind == 'forEvents'
-? rWaitEvents(doc, a)
 : "for ${a.attribute && !(a.attribute in RENDER_SELF_VALUES && a.containsKey('value')) ? rWhose(doc, a.ref, a.attribute) : rName(doc, a.ref)}${a.containsKey('value') ? ' to become ' + rValueSaid(a.attribute, a.value) : ' to change'}"
-String timeout = {
-switch (a.onTimeout ?: 'stopRun') {
-case 'continue': return 'then carry on anyway'
-case 'failurePath': return 'then treat it as a failure'
-default: return 'then stop'
-}
-}()
-out << (a.timeoutSeconds == null
-? "${n}Wait ${what}${rRestartOnce(a, once)}".toString()
-: "${n}Wait ${what}, giving up after ${rSeconds(a.timeoutSeconds)}, ${timeout}${rRestartOnce(a, once)}".toString())
+out << "${lead} ${what}${rRestartOnce(a, once)}".toString()
 }
 break
 case 'if':
@@ -7339,13 +7457,15 @@ String fname = a.name ?: '(no file yet)'
 out << (a.op == 'delete' ? "${n}Delete the file ${fname}" : "${n}${a.op == 'append' ? 'Add' : 'Write'} \"${a.text ?: ''}\" ${a.op == 'append' ? 'to the end of' : 'to'} the file ${fname}").toString()
 break
 case 'controlRule':
-String verb = [pause: 'Pause', resume: 'Resume', cancelTimers: 'Cancel the waits and delays of', runActions: 'Run the actions of'].get(a.op) ?: "${a.op}"
+if (a.op == 'cancelTimers') { out << "${n}Cancel delays: ${rRules(doc, a.rules)}".toString(); break }
+String verb = [pause: 'Pause', resume: 'Resume', runActions: 'Run the actions of'].get(a.op) ?: "${a.op}"
 out << "${n}${verb} ${rRules(doc, a.rules)}".toString()
 break
 case 'repeat':
 out << "${n}${renderRepeatHead(doc, a, rm)}${rm ? '' : ':'}".toString()
 out.addAll(renderActions(doc, (a.steps ?: []), indent + '    ', rm, once))
-out << "${indent}   ${rm ? 'END-REP. The' : 'End of the repeat; the'} steps after it run once it ends.${a.everySeconds != null ? rRestartOnce(a, once) : ''}".toString()
+String again = a.everySeconds != null ? rRestartOnce(a, once) : ''
+out << "${indent}   ${rm ? 'END-REP' : 'End of the repeat'}${again ? '.' + again : ''}".toString()
 break
 case 'stopRepeat':
 out << "${n}${rm ? 'STOP REPEATING' : 'Stop repeating'}: every repeat of this rule ends before its next pass".toString()
@@ -7375,7 +7495,7 @@ case 'track':
 out << "${n}${renderGradual(doc, a)}".toString()
 break
 case 'exit':
-out << "${n}${rm ? 'EXIT RULE' : 'Stop here'}: the rest of the steps do not run".toString()
+out << "${n}${rm ? 'Exit Rule' : 'Stop here: the rest of the steps do not run'}".toString()
 break
 case 'comment':
 out << "${n}Note: ${a.text ?: '(no text yet)'}".toString()
@@ -7403,10 +7523,9 @@ if (g != null) { triggers << rDeviceGroupWords(doc, g); i += ((List) g.nodes).si
 else { triggers << renderTrigger(doc, on[i]); i++ }
 }
 List off = all.findAll { it instanceof Map && ((Map) it).disabled == true }.collect { renderTrigger(doc, it) }
-String tj = triggers.size() < 2 ? (triggers ? triggers[0] as String : '') : triggers.size() == 2 ? "${triggers[0]} or ${triggers[1]}".toString() :
-triggers[0..-2].join(', ') + ', or ' + triggers[-1]
-out << (triggers ? "Runs when ${tj}.".toString() :
-(off ? 'Runs when: every trigger is disabled, so nothing starts it.' : 'Runs when: no trigger yet.'))
+if (triggers.size() == 1) out << "Runs when ${triggers[0]}.".toString()
+else if (triggers) { out << 'Runs when:'; triggers.each { out << "  ${it}".toString() } }
+else out << (off ? 'Runs when: every trigger is disabled, so nothing starts it.' : 'Runs when: no trigger yet.')
 if (off) out << "Disabled, so it does not start the rule: ${off.join('; ')}.".toString()
 if (doc.requiredExpression != null) {
 Map prerequisite = doc.requiredExpression
@@ -7645,16 +7764,9 @@ case 'dateRange':
 return rNowDates(doc, node)
 case 'setVariable':
 List sv = rNowVar(doc, node.ref)
-return sv == null ? rNowNotOnHub(doc, node.ref) : "now ${rNowSay(sv[0])}".toString()
+return sv == null ? null : "now ${rNowSay(sv[0])}".toString()
 }
 return null
-}
-String rNowNotOnHub(Map doc, Object key) {
-Map ctx = rNowCtx(doc)
-Object o = ctx == null ? null : ((Map) ctx.inv).ruleVariables
-if (!(o instanceof Map) || ((Map) o).notOnHub != true || ((Map) o).ruleId != doc.id) return null
-Map ref = key == null ? null : ((Map) (doc.refs ?: [:])).get(key)
-return ref?.kind == 'variable' && ref.scope == 'rule' ? 'not on the hub yet' : null
 }
 @Field static final Map RENDER_HSM_WORDS = [armedAway: 'Armed away', armingAway: 'Arming away', armedHome: 'Armed home',
 armingHome: 'Arming home', armedNight: 'Armed night', armingNight: 'Arming night', disarmed: 'Disarmed', allDisarmed: 'All disarmed']
@@ -7856,48 +7968,70 @@ return null
 return cur
 }
 List proposeClaimablePaths(Map doc) {
-List out = []
-((List) (doc.triggers instanceof List ? doc.triggers : [])).eachWithIndex { t, i -> out << "triggers.${i}".toString() }
-if (doc.conditions != null) out << 'conditions'
-if (doc.requiredExpression != null) out << 'requiredExpression'
+Map acc = pWalkRule(doc)
+List out = acc.claimable
 PROPOSE_RULE_SETTINGS.each { String k ->
 if (doc.containsKey(k) && doc.get(k) != SCHEMA_DEFAULTS.get(k)) out << k
 }
-pActionPaths(doc.actions instanceof List ? doc.actions : [], 'actions', out)
-pActionPaths(doc.onFailure instanceof List ? doc.onFailure : [], 'onFailure', out)
 return out
 }
-void pActionPaths(List actions, String path, List out) {
-actions.eachWithIndex { Object ao, int i ->
+List proposeElementPaths(Map doc) {
+return pWalkRule(doc).elements
+}
+@Field static final List PROPOSE_CLAIM_ROOTS = ['triggers', 'conditions', 'requiredExpression', 'actions', 'onFailure', 'onCancel']
+@Field static final List PROPOSE_STEP_LISTS = ['actions', 'then', 'otherwise', 'steps', 'onFailure', 'onCancel']
+Map pWalkRule(Map doc) {
+Map acc = [elements: [], claimable: []]
+((Map) (doc ?: [:])).each { Object k, Object v ->
+if (k != 'refs') pElementWalk(v, k as String, k as String, acc, k in PROPOSE_CLAIM_ROOTS)
+}
+return acc
+}
+void pElementWalk(Object node, String path, String field, Map acc, boolean open) {
+if (node instanceof List) {
+((List) node).eachWithIndex { Object v, int i ->
 String p = "${path}.${i}".toString()
-if (!(ao instanceof Map)) { out << p; return }
-Map a = ao
-if (a.type == 'repeat') {
-out << p
-if (a.condition instanceof Map) out << "${p}.condition".toString()
-if (a.steps instanceof List) pActionPaths((List) a.steps, "${p}.steps".toString(), out)
+if (!(v instanceof Map) && open && field in PROPOSE_STEP_LISTS) ((List) acc.claimable) << p
+pElementWalk(v, p, field, acc, open)
+}
 return
 }
-if (a.type == 'byMode') {
-out << p
-((List) (a.cases instanceof List ? a.cases : [])).eachWithIndex { Object c, int j ->
-if (c instanceof Map && ((Map) c).then instanceof List) pActionPaths((List) ((Map) c).then, "${p}.cases.${j}.then".toString(), out)
+if (!(node instanceof Map)) return
+Map m = node
+String key = pSchemaKey(m, field)
+boolean element = key != null && ALLOWED_FIELDS.containsKey(key)
+if (element) ((List) acc.elements) << path
+boolean branches = element && ((List) ALLOWED_FIELDS.get(key)).any { it in ['then', 'steps', 'cases'] }
+boolean childrenOpen = false
+if (open && element) {
+if (key.startsWith('trigger:')) {
+if (field == 'triggers') ((List) acc.claimable) << path
+} else if (key.startsWith('condition:')) {
+((List) acc.claimable) << path
+} else {
+if (!(branches && ((List) ALLOWED_FIELDS.get(key)).contains('then'))) ((List) acc.claimable) << path
+childrenOpen = branches
 }
-if (a.otherwise instanceof List) pActionPaths((List) a.otherwise, "${p}.otherwise".toString(), out)
-return
+} else if (open && !element && field in PROPOSE_STEP_LISTS) {
+((List) acc.claimable) << path
 }
-if (a.type != 'if') { out << p; return }
-out << "${p}.condition".toString()
-if (a.then instanceof List) pActionPaths((List) a.then, "${p}.then".toString(), out)
-if (a.elseIf instanceof List) {
-((List) a.elseIf).eachWithIndex { Object e, int j ->
-if (!(e instanceof Map)) return
-out << "${p}.elseIf.${j}.condition".toString()
-if (((Map) e).then instanceof List) pActionPaths((List) ((Map) e).then, "${p}.elseIf.${j}.then".toString(), out)
+m.each { Object k, Object v ->
+if (v instanceof Map || v instanceof List) {
+boolean o = childrenOpen && (k == 'condition' || k in PROPOSE_STEP_LISTS || k in ['elseIf', 'cases'])
+pElementWalk(v, "${path}.${k}".toString(), k as String, acc, o)
 }
 }
-if (a.otherwise instanceof List) pActionPaths((List) a.otherwise, "${p}.otherwise".toString(), out)
 }
+String pSchemaKey(Map m, String field) {
+if (field == 'elseIf' && !m.containsKey('type')) return 'action:elseIf'
+if (field == 'cases' && !m.containsKey('type')) return 'action:modeCase'
+if (m.kind instanceof String) return "trigger:${m.kind}".toString()
+if (!(m.type instanceof String)) return null
+if (ALLOWED_FIELDS.containsKey("condition:${m.type}".toString()) && !(field in PROPOSE_STEP_LISTS)) {
+return "condition:${m.type}".toString()
+}
+String sub = m.type == 'wait' ? m.waitKind as String : m.type == 'repeat' ? m.repeatKind as String : null
+return sub != null ? "action:${m.type}:${sub}".toString() : "action:${m.type}".toString()
 }
 String pText(Object v, int max) {
 if (v == null) return null
@@ -7911,6 +8045,7 @@ Set cited = [] as Set
 List claimable = proposeClaimablePaths(doc)
 Set claimableSet = claimable as Set
 Set citable = new HashSet(claimableSet)
+citable.addAll(proposeElementPaths(doc))
 PROPOSE_RULE_SETTINGS.each { if (doc.containsKey(it)) citable << it }
 List requirements = []
 if (requirementsIn instanceof List) {
@@ -7947,31 +8082,57 @@ if (!CHECK_STATUSES.contains(status)) {
 problem = "status '${pText(status, 64)}' is not one of ${CHECK_STATUSES.join(', ')}".toString()
 }
 if (text.trim().isEmpty()) problem = problem ?: 'the requirement has no text'
+String citation = null
 if (problem == null && status == 'satisfied') {
 List missing = where.findAll { proposeAt(doc, it as String) == null }
 List containers = where.findAll { !missing.contains(it) && !citable.contains(it) }
 if (where.isEmpty()) {
-problem = 'marked satisfied but does not say which part of the rule satisfies it'
+citation = 'it does not say which part of the rule does it'
 } else if (missing) {
-problem = "marked satisfied but cites ${missing.join(', ')}, which the rule does not contain".toString()
+citation = "it cites ${missing.join(', ')}, which the rule does not contain".toString()
 } else if (containers) {
-problem = "marked satisfied but cites ${containers.join(', ')}, which is not a single rule element; cite the exact trigger, condition, setting or action".toString()
+citation = "it cites ${containers.join(', ')}, which is a list, not one part of the rule".toString()
 }
+cited.addAll(where.findAll { citable.contains(it) })
 }
 if (problem != null) {
 status = 'unresolved'
 note = problem
-} else if (status == 'satisfied') {
-cited.addAll(where)
+} else if (citation != null) {
+note = note ? "${note} (${citation})".toString() : citation
+findings << [code: 'CITATION_UNCHECKED', severity: SEV_WARN, path: 'requirements',
+message: "the AI says the rule does \"${text}\", but ${citation}".toString()]
 }
 Map item = [id: pText(r.id, 64) ?: fallbackId, text: text, status: status, where: where]
 if (note != null) item.note = note
 items << item
 }
-List unclaimed = claimable.findAll { !cited.contains(it) }
+Set claimed = [] as Set
+cited.each { String p ->
+claimed << p
+claimed << "${p}.condition".toString()
+if (p.startsWith('triggers.')) { int j = p.indexOf('.', 9); if (j > 0) claimed << p.substring(0, j) }
+int w = p.indexOf('.predicate')
+if (w > 0 && (p.length() == w + 10 || p.startsWith('.', w + 10))) claimed << p.substring(0, w)
+}
+Map own = doc.refs instanceof Map ? doc.refs : [:]
+Closure flagStep = { Object path ->
+Object n = proposeAt(doc, path as String)
+if (!(n instanceof Map) || ((Map) n).type != 'setVariable' || !(((Map) n).op in [null, 'set'])) return null
+Map ref = (own.get(((Map) n).ref) ?: [:])
+return ref.kind == 'variable' && ref.scope == 'rule' && ref.type == 'boolean' ? n : null
+}
+Set setByCited = claimed.collect { ((Map) flagStep(it))?.ref }.findAll { it != null } as Set
+Closure clears = { Object path ->
+Map n = flagStep(path)
+if (n == null || !setByCited.contains(n.ref) || !n.containsKey('value')) return false
+Object initial = ((Map) own.get(n.ref)).initial
+return n.value == false || (initial != null && n.value == initial)
+}
+List unclaimed = claimable.findAll { !claimed.contains(it) && !(setByCited && clears(it)) }
 unclaimed.each { String p ->
 findings << [code: 'NOT_REQUESTED', severity: SEV_WARN, path: p,
-message: "the rule does this (${p}), but no requirement cites it".toString()]
+message: "Not asked for: ${proposeStepWords(doc, p)}".toString()]
 }
 items.findAll { it.status == 'unsupported' }.each { Map it ->
 findings << [code: 'REQUIREMENT_UNSUPPORTED', severity: SEV_BLOCK, path: 'requirements',
@@ -7982,7 +8143,7 @@ findings << [code: 'REQUIREMENT_UNRESOLVED', severity: SEV_BLOCK, path: 'require
 message: "not settled: ${it.text}${it.note ? ' (' + it.note + ')' : ''}".toString()]
 }
 boolean complete = !items.isEmpty() && items.every { it.status == 'satisfied' } && unclaimed.isEmpty() &&
-!findings.any { it.code in ['REQUIREMENTS_SHAPE', 'REQUIREMENTS_LIMIT'] }
+!findings.any { it.code in ['REQUIREMENTS_SHAPE', 'REQUIREMENTS_LIMIT', 'CITATION_UNCHECKED'] }
 return [items: items, unclaimed: unclaimed, complete: complete, findings: findings,
 basis: 'author-supplied; citations are checked exactly, their meaning is for the person to judge']
 }
@@ -8070,19 +8231,48 @@ List proposeScenarios(Map doc, Map inv, long now, String zone, Map sun = [:]) {
 List out = []
 long wallStart = new Date().getTime()
 ((List) (doc.triggers ?: [])).eachWithIndex { Object to, int ti ->
-Map t = to
+Map held = [:]
+try {
+Map s = pScenario(doc, inv, now, zone, sun, to, ti, wallStart, held)
+if (s != null) out << s
+} catch (Exception e) {
+String desc = null
+try { desc = renderTrigger(doc, to) } catch (Exception ignored) { desc = "trigger ${ti + 1}".toString() }
+String at = pLastPath((Map) held.sim)
+String said = e.toString().take(200)
+out << [trigger: ti, description: desc, outcome: 'skipped', admitted: false, error: said,
+why: "this scenario could not be simulated: ${said}${at ? ' (at ' + at + ')' : ''}".toString()]
+}
+}
+return out
+}
+@Field static final List PROPOSE_SCENARIO_UNFORCED = ['rulePaused', 'hubVariable', 'ruleInvocation', 'endpoint']
+String pLastPath(Map sim) {
+List trace = (sim?.trace instanceof List ? sim.trace : [])
+for (int i = trace.size() - 1; i >= 0; i--) {
+Object e = trace[i]
+if (e instanceof Map && ((Map) e).path instanceof String) return (String) ((Map) e).path
+}
+return null
+}
+Map pScenario(Map doc, Map inv, long now, String zone, Map sun, Map t, int ti, long wallStart, Map held) {
 String description = renderTrigger(doc, t)
 Map sim = simNew(inv, now, zone)
+held.sim = sim
 sim.wallStart = wallStart
 ((Map) (sun ?: [:])).each { k, v -> simSetSun(sim, k as String, ((Map) v).sunrise as String, ((Map) v).sunset as String) }
 List seedGaps = pSeedFromInventory(sim, inv)
 Map loaded = simLoad(sim, doc)
 if (!vActivatable(loaded)) {
-out << [trigger: ti, description: description, outcome: 'skipped', admitted: false,
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: 'the rule does not validate, so nothing was simulated']
-return
 }
-String dev = t.ref ? (((Map) ((Map) doc.refs).get(t.ref))?.id as String) : null
+Object devKey = t.ref ?: (t.refs instanceof List && !((List) t.refs).isEmpty() ? ((List) t.refs)[0] : null)
+String dev = devKey != null ? (((Map) ((Map) (doc.refs ?: [:])).get(devKey))?.id as String) : null
+if (dev == null && t.kind in ['deviceAttribute', 'threshold', 'button']) {
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false, error: 'no device',
+why: 'this scenario could not be simulated: the trigger names no device the rule refers to']
+}
 List assumptions = []
 long actions = proposeActionSpanMs((List) doc.actions)
 if (proposeHasUnboundedWait((List) doc.actions)) {
@@ -8096,9 +8286,8 @@ Object start = pOppositeValue(want)
 if (t.op != null) {
 List pair = pComparisonPair(t.op as String, t.value)
 if (pair == null) {
-out << [trigger: ti, description: description, outcome: 'skipped', admitted: false,
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: 'a comparison with another reading is not simulated automatically']
-return
 }
 start = pair[0]; want = pair[1]
 simSeed(sim, dev, t.attribute as String, start, now - 1000L)
@@ -8137,9 +8326,8 @@ break
 case 'duration':
 String why = pUnforceable((Map) t.predicate)
 if (why != null) {
-out << [trigger: ti, description: description, outcome: 'skipped', admitted: false,
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: "the held condition was not simulated: ${why}".toString()]
-return
 }
 assumptions << 'the held condition was assumed to become true now and stay true'
 pForcePredicate(sim, doc, t.predicate, now)
@@ -8153,17 +8341,19 @@ span = 25L * 3600000L + actions
 break
 }
 if (next == null || (next.at as long) - now > PROPOSE_MAX_SIM_MS - actions) {
-out << [trigger: ti, description: description, outcome: 'skipped', admitted: false,
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: next == null ? 'this schedule has no time coming up' : "its next time is ${coreLocal(sim, next.at as long).toLocalDateTime()}, too far ahead to simulate".toString()]
-return
 }
 span = (next.at as long) - now + actions
 assumptions << 'the clock was run forward to its next time'
 break
 default:
-out << [trigger: ti, description: description, outcome: 'skipped', admitted: false,
+if (t.kind in PROPOSE_SCENARIO_UNFORCED) {
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: "a ${t.kind} trigger is not simulated automatically".toString()]
-return
+}
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false, error: "no scenario for a ${t.kind} trigger".toString(),
+why: "this scenario could not be simulated: HAI has no scenario for a ${t.kind} trigger".toString()]
 }
 simAdvance(sim, Math.min(span, PROPOSE_MAX_SIM_MS))
 Map report = simReport(sim)
@@ -8207,9 +8397,7 @@ if (carried) s.carriedOn = carried
 if (gateNote) s.gateNote = gateNote
 if (!admitted && !gateNote) s.why = 'the trigger did not start a run under these inputs'
 if (runaway) s.why = runaway
-out << s
-}
-return out
+return s
 }
 Object pLongestDelay(Map a) {
 if (a.seconds instanceof Map) return a.seconds
@@ -8243,6 +8431,143 @@ simSeed(sim, dev, node.attribute as String, pOppositeValue(node.value), now - 20
 simInject(sim, [kind: 'attribute', device: dev, attribute: node.attribute, value: node.value, ts: now])
 }
 }
+}
+List proposeRetriggerFindings(Map doc, Map inv, long now, String zone, Map sun = [:]) {
+List trigs = (doc.triggers instanceof List ? doc.triggers : [])
+int ti = trigs.findIndexOf { Object o -> o instanceof Map && ((Map) o).disabled != true && ((Map) o).kind in ['deviceAttribute', 'button'] }
+if (ti < 0) return []
+Map t = trigs[ti]
+Map refs = (doc.refs instanceof Map ? doc.refs : [:])
+String dev = t.ref instanceof String ? (((Map) refs.get(t.ref))?.id as String) : null
+if (dev == null) return []
+List pair = null
+if (t.kind == 'deviceAttribute') {
+if (!(t.attribute instanceof String)) return []
+pair = t.op != null ? pComparisonPair(t.op as String, t.value) : [pOppositeValue(t.containsKey('value') ? t.value : 'changed'), t.containsKey('value') ? t.value : 'changed']
+if (pair == null) return []
+}
+long wallStart = new Date().getTime()
+long span = Math.min(proposeActionSpanMs((List) doc.actions) + 60000L, PROPOSE_MAX_SIM_MS)
+Closure newSim = { long at ->
+Map sim = simNew(inv, at, zone)
+sim.wallStart = wallStart
+((Map) (sun ?: [:])).each { k, v -> simSetSun(sim, k as String, ((Map) v).sunrise as String, ((Map) v).sunset as String) }
+pSeedFromInventory(sim, inv)
+refs.values().each { Object r ->
+Map row = r instanceof Map && ((Map) r).kind == 'variable' ? ((Map) (inv.variables ?: [:])).get(((Map) r).id) : null
+if (row?.value != null) ((Map) sim.variables).put(((Map) r).id, [value: row.value, writtenBy: 'inventory'])
+}
+sim
+}
+Closure run = { List times ->
+Map sim = newSim((times[0] as long) - 1000L)
+if (!vActivatable(simLoad(sim, doc))) return null
+times.each { Object x ->
+long when = x as long
+if (when > (sim.clock as long)) simAdvance(sim, when - (sim.clock as long))
+if (pair != null) {
+simSeed(sim, dev, t.attribute as String, pair[0], when - 500L)
+simInject(sim, [kind: 'attribute', device: dev, attribute: t.attribute, value: pair[1], ts: when])
+} else {
+simInject(sim, [kind: 'button', device: dev, number: t.number, action: t.action ?: 'pushed', ts: when])
+}
+}
+simAdvance(sim, span)
+return sim.runaway != null ? null : sim
+}
+Closure lateAfter = { long at -> Map sim = run([at]); sim == null ? [] : ((List) sim.effects).findAll { (it.at as long) > at + 1000L } }
+Closure lost = { long at, long again, List late ->
+Map sim = run([at, again])
+if (sim == null) return []
+List after = ((List) sim.effects).findAll { (it.at as long) >= again }
+return late.findAll { Map c -> !after.any { Map e -> e.device == c.device && e.command == c.command } }
+.unique { Map c -> "${c.device}|${c.command}".toString() }
+}
+String path = pFirstWaitPath((List) doc.actions, 'actions') ?: ''
+String who = rTriggerWords(doc, t)
+Closure name = { String id -> (((Map) ((Map) (inv.devices ?: [:])).get(id))?.name ?: refs.values().find { it instanceof Map && ((Map) it).id == id }?.name ?: id) as String }
+Closure say = { String when, long wait, Map c ->
+[code: 'BEHAVIOUR_RETRIGGER', severity: SEV_WARN, path: path,
+message: "${who} again${when}, during the ${pDurationWords(wait)} wait: the ${(c.command as String).capitalize()} for ${name(c.device as String)} never runs".toString()]
+}
+List out = []
+Map window = pFirstTimeWindow(doc)
+Map probe = newSim(now)
+Closure inside = { long at -> probe.clock = at; window == null ? null : coreInWindow(probe, window, doc) }
+Long start = null, end = null
+long step = 5L * 60000L
+if (window != null && inside(now) == true) start = now - 60000L
+for (long at = now; window != null && start == null && at < now + 24L * 3600000L; at += step) {
+Boolean a = inside(at), b = inside(at + step)
+if (a == null || b == null) break
+if (!a && b) {
+long s = at + step
+while (s - 60000L > at && inside(s - 60000L) == true) s -= 60000L
+start = s
+}
+}
+for (long at = (start ?: 0L) as long; start != null && end == null && at < (start as long) + 24L * 3600000L; at += step) {
+Boolean b = inside(at + step)
+if (b == null) break
+if (!b) {
+long e = at + step
+while (e - 60000L > at && inside(e - 60000L) == false) e -= 60000L
+end = e
+}
+}
+if (end == null) start = null
+long first = start != null ? (start as long) + 60000L : now
+List late = lateAfter(first)
+if (late.isEmpty()) return out
+long wait = ((late.collect { it.at as long }.min()) as long) - first
+if (end == null || first + wait.intdiv(2) < (end as long)) {
+((List) lost(first, first + wait.intdiv(2), late)).each { Map c -> out << say('', wait, c) }
+}
+if (end != null) {
+long e = end as long
+long at = Math.max(first, e - wait.intdiv(2))
+List lateHere = at == first ? late : lateAfter(at)
+long waitHere = lateHere ? ((lateHere.collect { it.at as long }.min()) as long) - at : 0L
+if (lateHere && e + 60000L < at + waitHere) {
+Object z = coreLocal(probe, e)
+String closes = String.format(' after %02d:%02d', z.getHour(), z.getMinute())
+((List) lost(at, e + 60000L, lateHere)).each { Map c -> out << say(closes, waitHere, c) }
+}
+}
+return out
+}
+Map pFirstTimeWindow(Map doc) {
+Map found = null
+Closure walk
+walk = { Object n ->
+if (found != null) return
+if (n instanceof Map) {
+if (((Map) n).type == 'timeWindow') { found = n; return }
+((Map) n).values().each { walk(it) }
+} else if (n instanceof List) ((List) n).each { walk(it) }
+}
+walk([doc.requiredExpression, doc.conditions, doc.triggers, doc.actions])
+return found
+}
+String pFirstWaitPath(List actions, String path) {
+if (!(actions instanceof List)) return null
+for (int i = 0; i < actions.size(); i++) {
+if (!(actions[i] instanceof Map)) continue
+Map a = actions[i]
+String p = "${path}.${i}".toString()
+if (a.type == 'wait') return p
+String inner = pFirstWaitPath((List) a.then, "${p}.then".toString()) ?:
+((List) (a.elseIf instanceof List ? a.elseIf : [])).withIndex().collect { Object e, int j -> e instanceof Map ? pFirstWaitPath((List) ((Map) e).then, "${p}.elseIf.${j}.then".toString()) : null }.find { it != null } ?:
+pFirstWaitPath((List) a.otherwise, "${p}.otherwise".toString()) ?: pFirstWaitPath((List) a.steps, "${p}.steps".toString())
+if (inner != null) return inner
+}
+return null
+}
+String pDurationWords(long ms) {
+long s = ms.intdiv(1000L)
+if (s >= 3600L && s % 3600L == 0L) return "${s.intdiv(3600L)} h".toString()
+if (s >= 60L && s % 60L == 0L) return "${s.intdiv(60L)} min".toString()
+return "${s} s".toString()
 }
 @Field static final String EVIDENCE_FORMAT = 'hai.evidence/1'
 Object proposeCanon(Object v) {
@@ -8300,12 +8625,19 @@ rules : inv.rules,
 ]
 return proposeEvidenceHash(basis, timing)
 }
+boolean proposeClean(Map p) {
+return p?.ready == true && ((Map) (p.coverage ?: [:])).checklistComplete == true &&
+!((List) (p.findings ?: [])).any { it instanceof Map && ((Map) it).code == 'SIMULATION_INCOMPLETE' }
+}
 List proposeActivationBlockers(List findings) {
 return findings.findAll { (it.code as String)?.endsWith('_UNVERIFIED') || it.code == 'REF_AVAILABILITY_UNKNOWN' }
 .collect { [code: it.code, path: it.path, message: it.message] }
 }
 List proposeRequiredApprovals(List findings) {
 return []
+}
+Map proposeCheckOptions(Map opts) {
+return [now: ((opts?.now ?: 0L) as long), zone: ((opts?.zone ?: 'UTC') as String), sun: (opts?.sun instanceof Map ? opts.sun : [:])]
 }
 Map proposeEvaluate(Map candidate, Object requirements, Map inv, Map active, Map opts) {
 long now = (opts.now ?: 0L) as long
@@ -8335,11 +8667,12 @@ ruleHash = opts.ruleHash instanceof String ? (String) opts.ruleHash : jsonHash(c
 problem = "the rule could not be rendered or hashed: ${e.message}".toString()
 }
 if (timing != null) { timing.proposeRenderDiffMs = this.now() - phaseStarted; phaseStarted = this.now() }
+String simProblem = null
 if (vActivatable(v) && problem == null) {
 try {
 scenarios = proposeScenarios(candidate, inv, now, zone, (opts.sun ?: [:]))
 } catch (Exception e) {
-problem = "simulation failed: ${e.message}".toString()
+simProblem = "the rule could not be simulated: ${e.toString().take(200)}".toString()
 }
 }
 if (timing != null) { timing.proposeScenariosMs = this.now() - phaseStarted; phaseStarted = this.now() }
@@ -8349,6 +8682,11 @@ findings << [code: 'REQUEST_MISSING', severity: SEV_WARN, path: '',
 message: 'the original request was not supplied, so the checklist cannot be read against it']
 }
 if (problem) findings << [code: 'PROPOSAL_INTERNAL', severity: SEV_BLOCK, path: '', message: problem]
+if (simProblem) findings << [code: 'SIMULATION_INCOMPLETE', severity: SEV_WARN, path: '', message: simProblem]
+scenarios.findAll { it.error != null }.each { Map sc ->
+findings << [code: 'SIMULATION_INCOMPLETE', severity: SEV_WARN, path: "triggers.${sc.trigger}".toString(),
+message: "when ${sc.description}: ${sc.why}".toString()]
+}
 boolean handles = (candidate?.errorPolicy as String) in ['continue', 'failurePath']
 List simFaults = handles ? [] : scenarios.collectMany { Map sc ->
 ((List) (sc.failures ?: [])).findAll { ((Map) it).code in PROPOSE_SIM_FAULTS }
@@ -8357,6 +8695,11 @@ List simFaults = handles ? [] : scenarios.collectMany { Map sc ->
 if (simFaults) {
 findings << [code: 'SIMULATION_FAILED', severity: SEV_BLOCK, path: '',
 message: "a step failed in the simulation, so it would fail on the hub and end the run: ${simFaults.take(3).join('; ')}".toString()]
+}
+String retriggerError = null
+if (opts.behaviour == true && vActivatable(v) && problem == null) {
+try { findings.addAll(proposeRetriggerFindings(candidate, inv, now, zone, (opts.sun ?: [:]))) }
+catch (Exception e) { retriggerError = e.toString().take(200) }
 }
 boolean blocked = findings.any { it.severity == SEV_BLOCK }
 List simGaps = scenarios.collectMany { (it.gaps ?: []) }.unique()
@@ -8370,7 +8713,7 @@ Map result = [
 kind       : 'hai.proposal/1',
 request : request,
 ruleHash : ruleHash,
-ready : !blocked && checks.complete,
+ready : !blocked,
 effects : 'no automation is activated and no device command is sent',
 validation : [activatable: vActivatable(v), complete: v.complete, workUsed: v.workUsed],
 findings : findings,
@@ -8395,6 +8738,7 @@ baseline: active == null ? 'none' : jsonHash(active, SCHEMA_DEFAULTS),
 baselineRevision: opts.baselineRevision, sun: opts.sun, source: opts.source],
 engine : [schema: SCHEMA_ID, compiler: COMPILER_VERSION, catalogue: CATALOGUE_VERSION],
 ]
+if (retriggerError != null) result.retriggerCheckError = retriggerError
 long packetStarted = timing == null ? 0L : this.now()
 if (!fromEditor) {
 result.evidenceFormat = EVIDENCE_FORMAT
@@ -8407,9 +8751,29 @@ timing.proposeEvidenceMs = this.now() - phaseStarted
 }
 return result
 }
+String proposeStepWords(Map doc, String path) {
+try {
+if (path in PROPOSE_RULE_SETTINGS) {
+Object v = doc.get(path)
+return path == 'rerunPolicy' ? "If triggered while running: ${rWords(v)}".toString() : "${rWords(path)}: ${rWords(v)}".toString()
+}
+Object n = proposeAt(doc, path)
+if (!(n instanceof Map)) return 'a step'
+boolean isCondition = path.startsWith('conditions') || path.startsWith('requiredExpression') ||
+path.endsWith('.condition') || path.contains('.condition.')
+String line = path.startsWith('triggers.') ? renderTrigger(doc, n)
+: isCondition ? rUnbracketed(renderCondition(doc, n))
+: (((List) renderActions(doc, [n])) ?: [])[0] as String
+line = (line ?: '').trim().replaceFirst(/^\d+\.\s*/, '').replaceFirst(/:\s*$/, '')
+if (!line) return 'a step'
+return line.length() > 120 ? line.substring(0, 117) + '...' : line
+} catch (Exception e) { return 'a step' }
+}
 @Field static final String AUTHOR_MODEL = 'claude-opus-5'
-@Field static final int AUTHOR_MAX_TOKENS = 16000
-@Field static final Map AUTHOR_MAX_TOKENS_BY_EFFORT = [low: 4000, medium: 8000, high: 16000]
+@Field static final int AUTHOR_MAX_TOKENS = 17000
+@Field static final Map AUTHOR_MAX_TOKENS_BY_EFFORT = [low: 8000, medium: 14000, high: 17000]
+@Field static final Map AUTHOR_NEXT_EFFORT = [low: 'medium', medium: 'high']
+@Field static final String AUTHOR_TOO_BIG = 'The request was too big for one draft. Split it into separate requests, for example one per device or job.'
 @Field static final int AUTHOR_TIMEOUT_SECONDS = 240
 @Field static final int AUTHOR_MAX_REPAIRS = 2
 @Field static final int AUTHOR_MAX_TRANSPORT_RETRIES = 2
@@ -8429,7 +8793,7 @@ return result
 @Field static final int AUTHOR_MAX_RETRY_AFTER_SECONDS = 120
 @Field static final String AUTHOR_TOOL_NAME = 'submit_rule'
 @Field static final String AUTHOR_GUIDE_FILE = 'hai-author-guide.txt'
-@Field static final String AUTHOR_GUIDE_SHA256 = '99ef64a463011bdc7fb9d8d8ac7cacd565e3dcf97ef04e50c65be8c05cddb0b3'
+@Field static final String AUTHOR_GUIDE_SHA256 = '93c780ae671a0e3bc92f7301b5d46bee43a9cce60b4f7daa3ad9ca902612f91a'
 String authorSystem() {
 String kept = (String) AUTHOR_GUIDE_CACHE.get(AUTHOR_GUIDE_SHA256)
 if (kept != null) return kept
@@ -8519,6 +8883,16 @@ required : ['requirements'],
 ],
 ]
 }
+String authorEverydayLine(Map inv) {
+Map v = inv?.everyday instanceof Map ? inv.everyday : null
+if (!v) return ''
+List parts = EVERYDAY_WORDS.collect { k, w ->
+Map m = w
+Object val = m.op == 'matches' ? m.pattern : v.get(k)
+val == null ? null : "${k}: ${((List) m.attributes)[0]} ${m.op} ${JsonOutput.toJson(val)}".toString()
+}.findAll { it != null }
+return parts ? "Everyday words (this household's levels): ${parts.join('; ')}\n".toString() : ''
+}
 Map authorStart(String request, Map inv, Map opts = [:]) {
 Map session = [
 request : request,
@@ -8560,7 +8934,7 @@ ${authorCommandTable()}
 
 Modes: ${JsonOutput.toJson(ctx.modes)}
 Variables: ${JsonOutput.toJson(ctx.variables.sort { a, b -> (a.name <=> b.name) ?: (a.id <=> b.id) })}
-
+${authorEverydayLine(inv)}
 ${authorRuleLines(inv)}"""
 String amendment = opts.activeRule instanceof Map ? """Amend the existing rule below. Return the complete hai.rule/1 document, keep its id exactly, and retain everything the household did not ask to change. The editor will show the differences before a person saves it. Do not activate the rule.
 Existing rule: ${JsonOutput.toJson(opts.activeRule)}
@@ -8568,8 +8942,57 @@ Existing rule: ${JsonOutput.toJson(opts.activeRule)}
 String user = """${amendment}
 The household asked:
 ${request}"""
-session.messages << [role: 'user', content: [[type: 'text', text: inventory],
+session.messages << [role: 'user', content: [[type: 'text', text: inventory, cache_control: [type: 'ephemeral']],
 [type: 'text', text: user]]]
+if (opts.clarify == true && !(opts.activeRule instanceof Map)) {
+session.phase = 'clarify'
+session.clarifyInventory = ('Devices, one per line: name | room\n' + aNameLines(inv) +
+'\n\nModes: ' + JsonOutput.toJson(ctx.modes) +
+'\nVariables: ' + JsonOutput.toJson(ctx.variables.collect { ((Map) it).name as String }.sort())).toString()
+}
+session.nextRequest = authorRequestBody(session)
+return session
+}
+@Field static final String AUTHOR_CLARIFY_MODEL = 'claude-haiku-5-5'
+@Field static final int AUTHOR_CLARIFY_MAX_TOKENS = 2000
+@Field static final int AUTHOR_CLARIFY_MAX_QUESTIONS = 3
+@Field static final int AUTHOR_CLARIFY_TIMEOUT_SECONDS = 30
+@Field static final String AUTHOR_CLARIFY_SYSTEM = 'You read a household\'s request for a home automation rule before it is drafted, against the devices, modes and variables listed. Ask only what a drafter would otherwise have to guess or leave unsettled: a device or speaker the request needs but does not name; a name that matches no listed device, or more than one; a previous state, such as "back to Home from Away"; a time or window with no end, such as "after sunset" or "in the evening" (until when?). Never ask how "dark" or "night" is judged: they mean sunset to sunrise. Never ask about anything the request settles or a sensible default covers. Reply with JSON only: {"questions": ["..."]}, at most 3, each one short plain line a homeowner can answer, or {"questions": []} when the request is clear.'
+Map aClarifyBody(Map session) {
+String names = (session.clarifyInventory ?: '') as String
+return [model: AUTHOR_CLARIFY_MODEL, max_tokens: AUTHOR_CLARIFY_MAX_TOKENS, output_config: [effort: 'low'],
+system: [[type: 'text', text: AUTHOR_CLARIFY_SYSTEM]],
+messages: [[role: 'user', content: [[type: 'text', text: names], [type: 'text', text: "The household asked:\n${session.request}".toString()]]]]]
+}
+Map aOnClarify(Map session, int httpStatus, String body, long at = 0L) {
+aSettle(session, httpStatus, body)
+session.phase = 'draft'
+session.clarifySent = 1
+session.remove('clarifyInventory')
+if (at > 0L) session.startedAt = at
+List questions = []
+try {
+Map resp = httpStatus == 200 ? new JsonSlurper().parseText(body ?: '') : null
+Map usage = (resp?.usage instanceof Map ? resp.usage : [:])
+long created = (usage.cache_creation_input_tokens ?: 0) as long
+long read = (usage.cache_read_input_tokens ?: 0) as long
+session.usage.input = (session.usage.input as long) + ((usage.input_tokens ?: 0) as long) + created + read
+session.usage.output = (session.usage.output as long) + ((usage.output_tokens ?: 0) as long)
+session.usage.cacheCreation = (session.usage.cacheCreation as long) + created
+session.usage.cacheRead = (session.usage.cacheRead as long) + read
+String text = ((List) (resp?.content instanceof List ? resp.content : [])).findAll { it instanceof Map && it.type == 'text' }
+.collect { ((Map) it).text ?: '' }.join('\n')
+int a = text.indexOf('{'), b = text.lastIndexOf('}')
+Object qs = resp?.stop_reason == 'end_turn' && a >= 0 && b > a ? ((Map) new JsonSlurper().parseText(text.substring(a, b + 1))).questions : null
+if (qs instanceof List) {
+questions = ((List) qs).findAll { it instanceof String && ((String) it).trim() }.collect { aCut(((String) it).trim(), 200) }
+.take(AUTHOR_CLARIFY_MAX_QUESTIONS)
+}
+} catch (Exception e) {
+questions = []
+}
+session.log << [what: 'clarified', httpStatus: httpStatus, questions: questions.size()]
+if (questions) return aFinish(session, 'questions', 'a few questions before drafting', [questions: questions, request: session.request])
 session.nextRequest = authorRequestBody(session)
 return session
 }
@@ -8584,6 +9007,10 @@ String line = "${d.id} | ${aLineText(d.name)} | ${aLineText(d.room) ?: '-'} | ${
 if (d.variable) line += " | variable ${d.variable}"
 line
 }.join('\n')
+}
+String aNameLines(Map inv) {
+return ((Map) (inv?.devices ?: [:])).values().findAll { Object o -> ((Map) o).disabled != true }
+.collect { Object o -> Map d = o; "${aLineText(d.name)} | ${aLineText(d.room) ?: '-'}".toString() }.sort().join('\n')
 }
 void aColourArgs(Object node) {
 if (node instanceof Map) {
@@ -8637,6 +9064,7 @@ return "Rules already on the hub, one per line: kind id | name | the devices tha
 "requirement's note rather than silently duplicating or contradicting that rule.\n" + lines.join('\n')
 }
 Map authorRequestBody(Map session) {
+if (session.phase == 'clarify') return aClarifyBody(session)
 List tools = [aTool()]
 if (((session.webSearchRemaining ?: 0) as int) > 0 || session.searchPaused == true) {
 tools << [type: 'web_search_20250305', name: 'web_search',
@@ -8644,9 +9072,9 @@ max_uses: Math.max(1, (session.webSearchRemaining ?: 0) as int)]
 }
 Map body = [
 model : AUTHOR_MODEL,
-max_tokens : (AUTHOR_MAX_TOKENS_BY_EFFORT.get(session.opts?.effort ?: 'high') ?: AUTHOR_MAX_TOKENS) as int,
+max_tokens : (AUTHOR_MAX_TOKENS_BY_EFFORT.get(aEffort(session)) ?: AUTHOR_MAX_TOKENS) as int,
 thinking : [type: 'adaptive'],
-output_config: [effort: (session.opts?.effort ?: 'high')],
+output_config: [effort: aEffort(session)],
 system : [[type: 'text', text: authorSystem(), cache_control: [type: 'ephemeral']]],
 tools : tools,
 tool_choice : [type: 'auto'],
@@ -8655,11 +9083,24 @@ messages : session.messages,
 if (session.budget == null) body.fallbacks = 'default'
 return body
 }
+String aEffort(Map session) {
+return (session.effort ?: session.opts?.effort ?: 'high') as String
+}
 Map aFinish(Map session, String status, String message, Map extra = [:]) {
 session.status = 'done'
 session.nextRequest = null
 session.messages = []
 session.remove('lastProposal')
+Map advisory = session.remove('advisory')
+if ((status == 'failed' || !(extra.proposal instanceof Map)) && advisory?.proposal instanceof Map && extra.noAdvisory != true) {
+session.log << [what: 'advisoryKept', why: message]
+Map first = advisory.proposal
+status = proposeClean(first) ? 'proposed' : 'proposedWithIssues'
+message = "a rule was drafted; the AI's answer to the simulation notes gave no usable rule (${message}), so its first draft is kept".toString()
+extra = [proposal: first]
+}
+extra = new LinkedHashMap(extra)
+extra.remove('noAdvisory')
 Map outcome = [status: status, message: message, attempts: session.attempts, repairs: session.repairs,
 transportRetries: session.transportRetries, usage: session.usage,
 firstAttemptParsed: session.firstAttemptParsed,
@@ -8680,6 +9121,7 @@ return session
 }
 Map authorOnResponse(Map session, Map inv, int httpStatus, String body, Map headers = [:], long at = 0L) {
 if (session.status != 'awaitingModel') return session
+if (session.phase == 'clarify') return aOnClarify(session, httpStatus, body, at)
 session.attempts = (session.attempts as int) + 1
 session.retryAfterSeconds = null
 aSettle(session, httpStatus, body)
@@ -8707,7 +9149,7 @@ String why = httpStatus == 401 ? 'the API key was not accepted'
 return aFinish(session, 'failed', why)
 }
 if (authorScopeKey(inv) != session.scopeKey) {
-return aFinish(session, 'failed', 'the devices or modes available to the engine changed while drafting; draft again')
+return aFinish(session, 'failed', 'the devices or modes available to the engine changed while drafting; draft again', [noAdvisory: true])
 }
 Map resp
 try { resp = new JsonSlurper().parseText(body) }
@@ -8730,7 +9172,18 @@ return aFinish(session, 'failed', 'the model declined this request')
 }
 List content = (resp.content instanceof List ? resp.content : [])
 if (stop == 'max_tokens') {
-return aFinish(session, 'failed', 'the model ran out of room before finishing the rule')
+String next = (String) AUTHOR_NEXT_EFFORT.get(aEffort(session))
+long left = at > 0L && (session.startedAt as long) > 0L ? (session.startedAt as long) + AUTHOR_MAX_ELAPSED_MS - at : AUTHOR_MAX_ELAPSED_MS
+if (next != null && !session.roomRetried && left >= (AUTHOR_TIMEOUT_SECONDS + AUTHOR_MIN_SEND_SECONDS) * 1000L) {
+session.roomRetried = true
+session.effort = next
+session.attempts = (session.attempts as int) - 1
+session.log << [what: 'outOfRoomRetry', effort: next]
+session.nextRequest = authorRequestBody(session)
+return session
+}
+session.log << [what: 'outOfRoom', effort: aEffort(session)]
+return aFinish(session, 'failed', AUTHOR_TOO_BIG)
 }
 if (stop == 'pause_turn') {
 if (authorFollowUpLimit(session) == 0) return aFinish(session, 'failed', 'the documentation lookup did not finish; no second AI request was sent')
@@ -8788,23 +9241,32 @@ if (opts.activeRule instanceof Map && jsonCanonicalise(rule, SCHEMA_DEFAULTS).ge
 return aFinish(session, 'failed', "the amended rule exceeds the ${HAI_DOC_BYTES}-byte runnable limit".toString())
 }
 Map proposal = proposeEvaluate(rule, requirements, inv, opts.activeRule,
-[now: opts.now ?: 0L, zone: opts.zone ?: 'UTC', request: session.request,
-sun: opts.sun, source: 'panel'])
+proposeCheckOptions(opts) + [request: session.request, source: 'panel', behaviour: true])
 aFirstAttempt(session, true, !proposal.findings.any { it.severity == SEV_BLOCK && (it.code as String)?.startsWith('SCHEMA_') })
 aOutsideContext(session, rule, proposal)
+if (proposal.retriggerCheckError) session.log << [what: 'retriggerCheckFailed', message: proposal.retriggerCheckError]
 List repairable = proposal.findings.findAll {
 it.severity == SEV_BLOCK && !(it.code in ['REQUIREMENT_UNSUPPORTED', 'REQUIREMENT_UNRESOLVED'])
 }
-List selfClaim = proposal.checklist.findAll { it.status == 'unresolved' && it.note?.startsWith('marked satisfied') }
-if (repairable || selfClaim) {
-List rejected = repairable + selfClaim.collect { [code: 'CHECKLIST', path: 'requirements.' + it.id, message: it.note] }
+List behaviour = proposal.findings.findAll { it.code in ['BEHAVIOUR_RETRIGGER', 'BEHAVIOUR_SKIPPABLE_OFF'] }
+String simSays = behaviour ? ('What the checks show this rule doing:\n' + behaviour.collect { "- ${it.message}" }.join('\n') +
+'\nIf the request needs something else, fix it (see How HAI runs a rule); if this is what it asks for, submit the same rule again.') : ''
+if (repairable) {
+List rejected = repairable
 String feedback = rejected.collect { "- ${it.code} at ${it.path}: ${it.message}" }.join('\n')
-return aRepairOrFinish(session, calls, "The engine rejected this rule:\n${feedback}".toString(), proposal, rejected)
+return aRepairOrFinish(session, calls, "The engine rejected this rule:\n${feedback}${simSays ? '\n' + simSays : ''}".toString(), proposal, rejected + behaviour)
 }
-String status = proposal.ready ? 'proposed' : 'proposedWithIssues'
-return aFinish(session, status, proposal.ready
-? 'a rule was drafted and passed every check; it has not been activated and no device was commanded'
-: 'a rule was drafted, but some requirements are unsupported, unsettled or not cited',
+if (behaviour && (session.repairs as int) < Math.min(AUTHOR_MAX_REPAIRS, authorRepairLimit(session))) {
+session.advisory = [proposal: proposal]
+return aRepairOrFinish(session, calls, "The rule is valid. ${simSays}".toString(), proposal, behaviour, false)
+}
+boolean clean = proposeClean(proposal)
+String status = clean ? 'proposed' : 'proposedWithIssues'
+boolean unsimulated = ((List) (proposal.findings ?: [])).any { it instanceof Map && ((Map) it).code == 'SIMULATION_INCOMPLETE' }
+return aFinish(session, status, clean
+? 'Drafted and checked. Nothing is active yet.'
+: unsimulated ? 'Drafted, but part of it could not be simulated. Read the notes before you activate it.'
+: 'Drafted. Read the notes under the rule before you activate it.',
 [proposal: proposal])
 }
 void aFirstAttempt(Map session, boolean parsed, boolean schemaValid) {
@@ -8872,7 +9334,7 @@ List kept = session.repairReasons
 kept << rec
 while (kept.size() > AUTHOR_MAX_REPAIRS + 1) kept.remove(0)
 }
-Map aRepairOrFinish(Map session, List calls, String feedback, Map proposal, List findings) {
+Map aRepairOrFinish(Map session, List calls, String feedback, Map proposal, List findings, boolean isError = true) {
 if ((session.repairs as int) >= Math.min(AUTHOR_MAX_REPAIRS, authorRepairLimit(session))) {
 session.log << [what: 'repairLimit', feedback: feedback]
 String message = authorRepairLimit(session) == 0
@@ -8884,7 +9346,7 @@ return aFinish(session, 'failed', message,
 session.repairs = (session.repairs as int) + 1
 aRecordRepair(session, findings)
 List results = calls.collect { Object c ->
-[type: 'tool_result', tool_use_id: ((Map) c).id, is_error: true, content: feedback]
+[type: 'tool_result', tool_use_id: ((Map) c).id, is_error: isError, content: feedback]
 }
 session.messages << [role: 'user', content: results]
 session.log << [what: 'repair', feedback: feedback]
@@ -8918,7 +9380,7 @@ session.pendingRequestId = "${session.generation}.${session.sent}".toString()
 session.inFlightId = session.pendingRequestId
 return [generation: session.generation as String, requestId: session.pendingRequestId]
 }
-@Field static final Map AUTHOR_PRICES = ['claude-opus-5': [input: 5.0d, output: 25.0d]]
+@Field static final Map AUTHOR_PRICES = ['claude-opus-5': [input: 5.0d, output: 25.0d], 'claude-haiku-5-5': [input: 0.10d, output: 0.50d]]
 @Field static final int AUTHOR_INPUT_OVERHEAD_TOKENS = 2000
 @Field static final int AUTHOR_MAX_BUDGET_ENTRIES = 16
 @Field static final List AUTHOR_UNPROCESSED_STATUSES = [400, 401, 403, 404, 413, 429]
@@ -8933,11 +9395,13 @@ return (budget.spentUsd as double) + open
 double authorReservationUsd(Map body) {
 Map price = AUTHOR_PRICES.get(body.model)
 if (price == null) return -1.0d
-long inputBound = (long) Math.ceil(JsonOutput.toJson(body).getBytes('UTF-8').length / 2.0d) + AUTHOR_INPUT_OVERHEAD_TOKENS
+String json = JsonOutput.toJson(body)
+long inputBound = (long) json.getBytes('UTF-8').length + AUTHOR_INPUT_OVERHEAD_TOKENS
+double cacheWrite = json.contains('"cache_control"') ? 1.25d : 1.0d
 long outputBound = (body.max_tokens ?: AUTHOR_MAX_TOKENS) as long
 int searches = ((List) (body.tools ?: [])).find { it.name == 'web_search' }?.max_uses ?: 0
 long searchInputAllowance = 5000L * searches
-return (inputBound + searchInputAllowance) * (price.input as double) / 1e6d +
+return (inputBound * cacheWrite + searchInputAllowance) * (price.input as double) / 1e6d +
 outputBound * (price.output as double) / 1e6d + searches * AUTHOR_WEB_SEARCH_USD
 }
 String aReserve(Map session, String requestId, Map body) {
@@ -9078,7 +9542,7 @@ Map authorPrepareSend(Map session, long at, int maxBytes = AUTHOR_MAX_STORED_SES
 if (session.status != 'awaitingModel' || session.nextRequest == null) {
 return [send: false, session: authorBoundSession(session, maxBytes)]
 }
-if (((session.sent ?: 0) as int) >= 1 + Math.max(authorFollowUpLimit(session), authorRepairLimit(session))) {
+if (((session.sent ?: 0) as int) - ((session.clarifySent ?: 0) as int) - (session.roomRetried ? 1 : 0) >= 1 + Math.max(authorFollowUpLimit(session), authorRepairLimit(session))) {
 aFinish(session, 'failed', 'the draft has used its allowed AI requests')
 return [send: false, session: authorBoundSession(session, maxBytes)]
 }
@@ -9099,6 +9563,7 @@ if (!live) return [send: false, session: stored]
 return [send: true, session: stored, tag: tag, timeoutSeconds: allowance.timeoutSeconds, body: body]
 }
 Map authorSendAllowance(Map session, long at) {
+if (session.phase == 'clarify') return [ok: true, timeoutSeconds: AUTHOR_CLARIFY_TIMEOUT_SECONDS]
 long started = (session.startedAt ?: 0L) as long
 if (started <= 0L) return [ok: true, timeoutSeconds: AUTHOR_TIMEOUT_SECONDS]
 long remaining = (started + AUTHOR_MAX_ELAPSED_MS - at).intdiv(1000L)
@@ -9387,8 +9852,8 @@ List blockers = []
 String simulationNote
 if (vActivatable(v) && renderProblem == null) {
 Map p = proposeEvaluate(rule, editorRequirements(rule), inv, null,
-new LinkedHashMap(opts ?: [:]) + [request: 'Checked in the editor', source: 'editor',
-validation: v, rendering: rendering, ruleHash: ruleHash])
+new LinkedHashMap(opts ?: [:]) + proposeCheckOptions(opts) +
+[request: 'Checked in the editor', source: 'editor', validation: v, rendering: rendering, ruleHash: ruleHash])
 if (timing != null) timing.proposalMs = now() - phaseStarted
 findings = ((List) p.findings).findAll { !(it.code in ['NOT_REQUESTED', 'REQUIREMENT_UNSUPPORTED', 'REQUIREMENT_UNRESOLVED', 'REQUEST_MISSING']) && it.audience != 'internal' }
 simulation = p.simulation
@@ -9563,7 +10028,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = 'ea3caa5abcf009f6'
+@Field static final String CHECKER_BUILD = '0748aa19eea17d84'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
@@ -9607,7 +10072,7 @@ if (req.simulate == true && vActivatable(v)) {
 try {
 simulation = proposeScenarios(doc, inv, (req.now ?: 0L) as long, (req.zone ?: 'UTC') as String, (req.sun ?: [:]))
 } catch (Exception e) {
-problem = "the rule could not be read back or simulated: ${e.message}".toString()
+problem = "the rule could not be read back or simulated: ${e.toString().take(200)}".toString()
 }
 }
 return [validation: v, simulation: simulation, problem: problem]

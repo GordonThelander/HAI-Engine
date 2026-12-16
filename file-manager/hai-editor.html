@@ -229,7 +229,7 @@ textarea.title-input { width: 100%; min-height: 38px; font-family: inherit; line
 .line-main .cond-stack { margin-left: 4px; }
 .cond-stack.cond-inline { display: inline; margin-left: 0; }
 .cond-inline > .cond-row, .cond-inline > .cond-join { display: inline; }
-.cond-inline > .cond-join { font-size: inherit; margin: 0 2px; padding: 0 2px; }
+.cond-inline > .cond-join { font-size: inherit; margin: 0; padding: 0 2px; }
 .cond-nest { padding-left: 14px; margin: 1px 0; }
 
 .cond-paren { display: block; font-weight: 600; line-height: 1.2; }
@@ -295,6 +295,10 @@ textarea.title-input { width: 100%; min-height: 38px; font-family: inherit; line
   border: 1px solid var(--border-strong); background: var(--bg); color: inherit;
 }
 .ai-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.ai-q { display: flex; flex-direction: column; gap: 4px; }
+.ai-q input { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--bg); color: inherit; }
 
 .sheet > .swap-box { width: min(900px, 100%); display: block; padding: 16px 18px 0; }
 .swap-box h2 { font-size: 18px; margin: 0 0 6px; }
@@ -1320,7 +1324,9 @@ body.form-open { overflow: hidden; }
   
   #hub-ctl > .chip { order: 45; }
   #btn-migration { order: 50; }
-  #btn-close-editor, #hub-ctl > .btn.danger, #hub-ctl > .chip.valid { display: none !important; }
+  #btn-close-editor, #hub-ctl > .btn.danger { display: none !important; }
+  
+  .hub-ctl > .chip.state-chip { width: auto; min-width: 0; padding: 2px 6px; font-size: 12px; }
   
   .vars-read { padding-left: 0; }
   table.vars, table.vars tbody, table.vars tr, table.vars td { display: block; width: auto; }
@@ -1388,7 +1394,7 @@ body.form-open { overflow: hidden; }
   <div id="ai-progress" class="ai-progress" role="status" aria-live="polite" hidden><span class="spin" aria-hidden="true"></span><span id="ai-progress-text">Drafting with AI...</span></div>
   <div class="sheet" id="sheet" hidden></div>
   <div class="layout">
-    <button id="btn-expand-nav" class="nav-expand" type="button" aria-label="Expand rule list" title="Expand rule list"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="m6.2 3.2-1.1 1.1L8.8 8l-3.7 3.7 1.1 1.1L11 8z"/></svg></button>
+    <button id="btn-expand-nav" class="nav-expand" type="button" aria-label="Rules" title="Show the rule list"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="m6.2 3.2-1.1 1.1L8.8 8l-3.7 3.7 1.1 1.1L11 8z"/></svg></button>
     <nav class="nav" id="rule-list-nav" aria-label="Rules">
       <div class="nav-head">
         <button id="btn-collapse-nav" class="icon-btn" type="button" aria-label="Collapse rule list" title="Collapse rule list"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="m9.8 3.2 1.1 1.1L7.2 8l3.7 3.7-1.1 1.1L5 8z"/></svg></button>
@@ -2629,6 +2635,14 @@ function readyLight(l) {
     if (d && isObj(t)) t.ref = ensureDeviceRef(d);
     return t;
   }
+  function kindWords(k) {
+    if (dirty || cur.kind !== 'draft') return k;
+    var r = S && S.runtimeUrl && isObj(doc) ? hubRuleFor(doc.id) : null;
+    var d = r ? (S.drafts || []).find((function(x) {
+      return x.id === cur.id;
+    })) : null;
+    return r && sameAsHub(d, r) ? 'On the hub' : k + ', saved';
+  }
   function setDirty(v) {
     var was = !!dirty;
     dirty = v;
@@ -2641,7 +2655,7 @@ function readyLight(l) {
     var disc = $('btn-discard');
     if (disc) disc.disabled = !v;
     var k = cur.kind === 'draft' ? 'Draft' : cur.kind === 'amended' ? 'Amended by AI' : cur.kind === 'installed' ? 'Copy of the rule on the hub' : cur.kind === 'proposal' ? 'Copy of an earlier AI rule' : cur.kind === 'held' ? 'Copy held for review' : 'New rule';
-    $('kind').textContent = k + (!dirty && cur.kind === 'draft' ? ', saved' : '');
+    $('kind').textContent = kindWords(k);
     if (dirty) $('kind').appendChild(h('span', {
       class: 'sr-only'
     }, ', unsaved'));
@@ -6319,7 +6333,15 @@ function readyLight(l) {
     var n = Math.abs(v);
     return (roomy && n % 60 === 0 ? n / 60 + (n === 60 ? ' hour' : ' hours') : roomy ? n + (n === 1 ? ' minute' : ' minutes') : n + ' min') + (v < 0 ? ' before' : ' after');
   }
-  var AI_NOTE_CODES = [ 'REQUIREMENT_UNSUPPORTED', 'REQUIREMENT_UNRESOLVED', 'REQUIREMENTS_SHAPE', 'REQUIREMENTS_LIMIT', 'NOT_REQUESTED', 'REF_OUTSIDE_CONTEXT' ];
+  var AI_NOTE_CODES = [ 'REQUIREMENT_UNSUPPORTED', 'REQUIREMENT_UNRESOLVED', 'REQUIREMENTS_SHAPE', 'REQUIREMENTS_LIMIT', 'NOT_REQUESTED', 'REF_OUTSIDE_CONTEXT', 'BEHAVIOUR_RETRIGGER', 'CITATION_UNCHECKED' ];
+  var loadedDoc = null;
+  function aiBehaviour() {
+    var a = cur && cur.assessment;
+    if (!a || !Array.isArray(a.findings) || loadedDoc === null || JSON.stringify(doc) !== loadedDoc) return [];
+    return a.findings.filter((function(f) {
+      return f && f.code === 'BEHAVIOUR_RETRIGGER';
+    }));
+  }
   function aboutTheRequest(f) {
     if (!f) return false;
     if (f.code) return AI_NOTE_CODES.indexOf(f.code) >= 0;
@@ -9941,11 +9963,15 @@ function readyLight(l) {
     return box;
   }
   function ownNowCell(r, ref) {
-    var rv = S.ruleVariables && isObj(doc) && S.ruleVariables.ruleId === doc.id ? S.ruleVariables.values : null;
-    if (!rv) return h('span', {
+    var own = S.ruleVariables && isObj(doc) && S.ruleVariables.ruleId === doc.id ? S.ruleVariables : null;
+    var rv = own ? own.values : null;
+    if (!rv) return own && own.notOnHub === true ? h('span', {
       class: 'muted',
       title: 'This rule is not on the hub, so it has no value yet.'
-    }, 'not on the hub');
+    }, 'not on the hub') : h('span', {
+      class: 'muted',
+      title: 'The hub has not reported this rule\'s own values yet.'
+    }, 'not read');
     var id = r.id || ref && ref.id;
     var val = Object.prototype.hasOwnProperty.call(rv, id) ? rv[id] : id === 'rv:privateBoolean' ? true : ref && ref.initial !== undefined ? ref.initial : undefined;
     var text = val === undefined || val === null || val === '' ? h('span', {
@@ -10470,22 +10496,6 @@ function readyLight(l) {
     var keys = Array.isArray(node.rules) ? node.rules : [];
     return keys.length ? vb(listWords(keys.map(refName))) : ph('choose rules');
   }
-  function switchedNote(node) {
-    if (node.type === 'controlRule' && (node.op === 'disable' || node.op === 'enable')) return '';
-    var keys = Array.isArray(node.rules) ? node.rules : [];
-    var moved = keys.filter((function(k) {
-      var r = isObj(doc.refs) ? doc.refs[k] : null;
-      if (!r || r.kind !== 'rmRule') return false;
-      return (S.rmRules || []).some((function(x) {
-        return String(x.id) === String(r.id) && x.switchedTo;
-      }));
-    }));
-    if (!moved.length) return '';
-    var who = keys.length === 1 ? '' : listWords(moved.map(refName)) + ' ';
-    return h('span', {
-      class: 'muted'
-    }, ' (' + who + (moved.length === 1 ? 'goes' : 'go') + ' to ' + (moved.length === 1 ? 'its' : 'their') + ' HAI copy while switched over)');
-  }
   var SELF_VALUES = {
     switch: 1,
     motion: 1,
@@ -10747,7 +10757,8 @@ function readyLight(l) {
         class: 'cond-join kw',
         role: 'button',
         tabindex: '0',
-        title: 'Change how these two conditions join',
+        'aria-label': joinW,
+        title: 'Change how these conditions join',
         onclick: function(e) {
           pickJoin(e, i);
         },
@@ -10778,6 +10789,10 @@ function readyLight(l) {
       while ((tn = tw.nextNode()) && !/\S/.test(tn.nodeValue)) {}
       if (tn) tn.nodeValue = tn.nodeValue.replace(/\S/, (function(ch) {
         return ch.toUpperCase();
+      }));
+      Array.prototype.forEach.call(box.querySelectorAll(':scope > .cond-join'), (function(j) {
+        box.insertBefore(document.createTextNode(' '), j);
+        if (j.nextSibling) box.insertBefore(document.createTextNode(' '), j.nextSibling);
       }));
     }
     return box;
@@ -11330,10 +11345,10 @@ function readyLight(l) {
     if ((at === 'sunrise' || at === 'sunset') && off) out = [ vb(offsetWord(off) + ' ' + at) ];
     return out;
   }
-  function onTimeoutWords(node) {
-    if (node.timeoutSeconds === undefined) return [];
-    var then = ENUM_WORDS.onTimeout[node.onTimeout || 'stopRun'] || 'stop';
-    return [ ', giving up after ', vb(isObj(node.timeoutSeconds) ? 'a time from a variable' : secondsText(node.timeoutSeconds)), ' and then ', vb(then) ];
+  function waitLead(node) {
+    if (node.timeoutSeconds === undefined) return [ 'Wait' ];
+    var orElse = node.onTimeout === 'continue' ? '' : node.onTimeout === 'failurePath' ? ', else fail,' : ', else stop,';
+    return [ 'Wait up to ', vb(isObj(node.timeoutSeconds) ? 'a time from ' + refName(node.timeoutSeconds.ref) : secondsText(node.timeoutSeconds)), orElse ];
   }
   function phrase(family, node, extra) {
     var spec = specFor(family, node);
@@ -11571,7 +11586,7 @@ function readyLight(l) {
      case 'condition:waitOutcome':
       if (neg) break;
       use('value');
-      t('the wait before this step ', node.value === 'timeout' ? vb('gave up') : node.value === 'event' ? vb('got what it waited for') : ph('ended how'));
+      t(node.value === 'timeout' ? vb('wait timed out') : node.value === 'event' ? vb('wait came in time') : ph('ended how'));
       break;
 
      case 'condition:dayOfWeek':
@@ -11605,9 +11620,8 @@ function readyLight(l) {
       {
         use('ref', 'attribute', 'value', 'op', 'seconds');
         var below = node.op === 'below' !== neg;
-        var secs = tokOf(spec, node, 'seconds');
         var since = node.attribute === undefined ? [ devicesWords(node), ' last reported anything' ] : node.value === undefined ? [ devicesWords(node), "'s ", vb(attrWord(node.attribute)), ' was last reported' ] : SELF_VALUES[node.attribute] ? [ devicesWords(node), ' was last reported ', vb(valueWord(node, node.value) || String(node.value)) ] : [ devicesWords(node), "'s ", vb(attrWord(node.attribute)), ' was last reported as ', vb(String(node.value)) ];
-        t(vb(below ? 'less than' : 'at least'), ' ', val('seconds', 'how long'), secs && /^1 /.test(secs) ? ' has passed since ' : ' have passed since ', since);
+        t(since, ' ', vb(below ? 'less than' : 'at least'), ' ', val('seconds', 'how long'), ' ago');
         negDone = neg;
         break;
       }
@@ -11636,7 +11650,7 @@ function readyLight(l) {
         use('ref', 'refs', 'command', 'args');
         var d = devicesWords(node);
         if (!node.command) {
-          t(ph('choose what to do'), ' to ', d);
+          if (node.ref === undefined && !(Array.isArray(node.refs) && node.refs.length)) t(ph('choose a device and what to do')); else t(ph('choose what to do'), ' to ', d);
           break;
         }
         var aw = argsWords(node);
@@ -11731,12 +11745,15 @@ function readyLight(l) {
      case 'wait:forEvent':
       use('ref', 'attribute', 'value', 'timeoutSeconds', 'onTimeout');
       var selfSaid = node.attribute && SELF_VALUES[node.attribute] && node.value !== undefined;
-      t('Wait until ', devicesWords(node), selfSaid ? '' : node.attribute ? [ "'s ", vb(attrWord(node.attribute)) ] : [ ' ', ph('choose what it reports') ], node.value !== undefined ? [ ' becomes ', vb(valueWord(node, node.value)) ] : ' changes', onTimeoutWords(node));
+      t(waitLead(node), ' until ', devicesWords(node), selfSaid ? '' : node.attribute ? [ "'s ", vb(attrWord(node.attribute)) ] : [ ' ', ph('choose what it reports') ], node.value !== undefined ? [ ' becomes ', vb(valueWord(node, node.value)) ] : ' changes');
       break;
 
      case 'wait:forEvents':
       use('events', 'match', 'timeoutSeconds', 'onTimeout');
-      if (Array.isArray(node.events) && node.events.length === 1) t('Wait until this happens', onTimeoutWords(node), ':'); else t('Wait for ', vb(node.match === 'all' ? 'all' : 'any'), ' of these', onTimeoutWords(node), ':', Array.isArray(node.events) && node.events.length ? '' : h('span', {
+      var liveEvents = (Array.isArray(node.events) ? node.events : []).filter((function(e) {
+        return !(isObj(e) && e.disabled === true);
+      })).length;
+      t(waitLead(node), ' for', liveEvents === 1 ? '' : [ ' ', vb(node.match === 'all' ? 'all' : 'any'), ' of' ], ':', Array.isArray(node.events) && node.events.length ? '' : h('span', {
         class: 'muted'
       }, ' no events yet, add them below'));
       break;
@@ -11745,8 +11762,7 @@ function readyLight(l) {
       {
         use('predicate', 'staysSeconds', 'timeoutSeconds', 'onTimeout');
         var pred = node.predicate;
-        if (node.staysSeconds) t('Wait until ', staysWords(pred, vb(secondsText(node.staysSeconds)), true)); else t('Wait until ', condWords(pred, false));
-        t(onTimeoutWords(node));
+        if (node.staysSeconds) t(waitLead(node), ' until ', staysWords(pred, vb(secondsText(node.staysSeconds)), true)); else t(waitLead(node), ' until ', condWords(pred, false));
         break;
       }
 
@@ -11757,13 +11773,13 @@ function readyLight(l) {
 
      case 'repeat:every':
       use('everySeconds', 'times', 'steps');
-      t(kw('REPEAT'), ' every ', val('everySeconds', 'how often'), ', ', node.times !== undefined ? vb(node.times + (node.times === 1 ? ' time' : ' times')) : vb('until stopped'));
+      t(kw('Repeat'), ' every ', val('everySeconds', 'how often'), ', ', node.times !== undefined ? vb(node.times + (node.times === 1 ? ' time' : ' times')) : vb('until stopped'));
       break;
 
      case 'repeat:while':
      case 'repeat:until':
       use('condition', 'everySeconds', 'steps');
-      t(kw(k === 'repeat:while' ? 'REPEAT WHILE' : 'REPEAT UNTIL'), condAfter(node.condition), node.everySeconds !== undefined ? [ ', every ', vb(secondsText(node.everySeconds)) ] : '');
+      t(kw(k === 'repeat:while' ? 'Repeat While' : 'Repeat Until'), condAfter(node.condition), node.everySeconds !== undefined ? [ ' every ', vb(secondsText(node.everySeconds)) ] : '');
       break;
 
      case 'later':
@@ -11784,9 +11800,7 @@ function readyLight(l) {
       break;
 
      case 'exit':
-      t(kw('EXIT RULE'), h('span', {
-        class: 'muted'
-      }, ': the steps after this do not run'));
+      t(kw('Exit Rule'));
       break;
 
      case 'comment':
@@ -11809,13 +11823,13 @@ function readyLight(l) {
         t('Private Boolean ', vb(node.value === true ? 'true' : 'false'), ': ', vb(sbr.map((function(k) {
           var r = isObj(doc.refs) ? doc.refs[k] : null;
           return r && r.kind === 'self' ? 'this rule' : r && r.name ? r.name : refName(k);
-        })).join(', ')), switchedNote(node));
+        })).join(', ')));
         break;
       }
 
      case 'controlRule':
       use('rules', 'op');
-      t(RULE_OP_WORDS[node.op] ? node.op === 'cancelTimers' ? 'Cancel the delayed actions of' : RULE_OP_WORDS[node.op] : node.op ? cap(decamel(node.op).toLowerCase()) : ph('choose what to do'), ' ', rulesWords(node), switchedNote(node));
+      t(RULE_OP_WORDS[node.op] ? node.op === 'cancelTimers' ? 'Cancel delays:' : RULE_OP_WORDS[node.op] : node.op ? cap(decamel(node.op).toLowerCase()) : ph('choose what to do'), ' ', rulesWords(node));
       break;
 
      case 'return':
@@ -11929,7 +11943,7 @@ function readyLight(l) {
         class: 'muted'
       }, cap(fs.label.replace(/\s*\(.*\)$/, '')).toLowerCase() + ': '), vb(said));
     }));
-    if (family !== 'condition' && isObj(node.condition) && family === 'trigger' && !becomesOf(node) && !(extra && extra.allOf)) t(', only if ', condWords(node.condition, false));
+    if (family !== 'condition' && isObj(node.condition) && (family === 'trigger' || family === 'event') && !becomesOf(node) && !(extra && extra.allOf)) t(', only if ', condWords(node.condition, false));
     return {
       parts: out,
       used: used,
@@ -12543,11 +12557,9 @@ function readyLight(l) {
       path: 'settings',
       glyphs: [ 'gear' ],
       kind: 'action',
-      text: sw.length ? sw : rmSettingsOnly() ? [ h('span', {
+      text: sw.length ? sw : [ h('span', {
         class: 'sr-only'
-      }, 'Rule settings') ] : [ h('span', {
-        class: 'muted'
-      }, 'All at their defaults') ]
+      }, 'Rule settings') ]
     }));
     page.appendChild(st.el);
     root.appendChild(page);
@@ -12579,9 +12591,6 @@ function readyLight(l) {
     return (S.specs.ruleSettings || []).find((function(f) {
       return f.name === name;
     })) || null;
-  }
-  function rmSettingsOnly() {
-    return typeof doc.id === 'string' && doc.id.indexOf('rm:') === 0 && !settingsWords().length;
   }
   function settingsWords() {
     var out = [];
@@ -14311,15 +14320,19 @@ function readyLight(l) {
       var p = String(f.path || '');
       return base && (p === base || p.indexOf(base + '.') === 0);
     }));
+    mine = mine.filter((function(f) {
+      return f.code === 'TIP_PREREQUISITE' || f.severity === 'block' || !onALine(f);
+    }));
+    mine.sort((function(a, b) {
+      return (b.severity === 'block') - (a.severity === 'block');
+    }));
     if (!mine.length || form.o.isNew) return;
     box.appendChild(h('p', {
-      class: 'eyebrow'
-    }, 'The hub says'));
-    mine.slice(0, 4).forEach((function(f) {
-      box.appendChild(h('p', {
-        class: 'line-why' + (f.severity === 'warn' ? ' warn' : '')
-      }, cap(f.message)));
-    }));
+      class: 'line-why' + (mine[0].severity === 'warn' ? ' warn' : ''),
+      title: mine.map((function(f) {
+        return cap(f.message);
+      })).join('\n')
+    }, shortFinding(mine[0])));
   }
   function formProblem() {
     var p = formProblemAt();
@@ -14899,8 +14912,8 @@ function readyLight(l) {
       preview: function() {
         var sw = settingsWords();
         return sw.length ? sw : [ h('span', {
-          class: 'muted'
-        }, 'All at their defaults.') ];
+          class: 'sr-only'
+        }, 'Rule settings') ];
       }
     });
   }
@@ -15585,7 +15598,7 @@ function readyLight(l) {
       i: -1
     };
     var mixed = ops.indexOf('and') >= 0 && ops.indexOf('or') >= 0;
-    var into = box, bracket = null;
+    var into = box, bracket = null, anyCut = false;
     var pairUp = function(i) {
       var pair = rows.splice(i, 2);
       ops.splice(i, 1);
@@ -15657,6 +15670,7 @@ function readyLight(l) {
       };
       var isBracket = isGroupNode(isObj(g) && g.type === 'not' && isObj(g.of) ? g.of : g);
       if (cf && i !== open && isBracket) acts.compact = true;
+      if (cf && i !== open && !isBracket && condText(r.node, 1e3) !== condText(r.node, 60)) anyCut = true;
       into.appendChild(cf && i !== open && !isBracket ? condCompact(r, i, path) : condRowCard(r, rows.length, acts));
       if (bracket && ops[i] !== 'and') {
         bracket.appendChild(h('span', {
@@ -15670,7 +15684,7 @@ function readyLight(l) {
     if (mixed) box.appendChild(h('p', {
       class: 'help essential cond-reads'
     }, 'Reads as: ', condWords(holder[key], false)));
-    if (cf && !opts.nested) box.appendChild(h('p', {
+    if (cf && !opts.nested && anyCut) box.appendChild(h('p', {
       class: 'help'
     }, h('button', {
       type: 'button',
@@ -16078,7 +16092,7 @@ function readyLight(l) {
       class: 'part-head'
     }, h('span', {
       class: 'part-title'
-    }, isGroupNode(inner) ? inner.type === 'count' ? cap(countLead(inner)) : 'In brackets' : count > 1 && sp ? condText(inner, 48) : 'Condition'), h('span', {
+    }, isGroupNode(inner) ? inner.type === 'count' ? cap(countLead(inner)) : inner.type === 'xor' && inner.of.length === 2 ? 'In brackets: only one of these two' : 'In brackets' : count > 1 && sp ? condText(inner, 48) : 'Condition'), h('span', {
       class: 'part-type'
     }, inner && inner.type === 'count' ? null : sp ? sp.label : 'A condition this editor cannot show'), h('span', {
       class: 'spacer'
@@ -17082,7 +17096,7 @@ function readyLight(l) {
     chip.className = 'chip ' + (aiReview && check.status === 'valid' ? 'attention' : check.status);
     chip.textContent = aiReview && check.status === 'valid' ? 'AI review needed' : STATUS_TEXT[check.status] || check.status;
     chip.title = 'The hub checked this rule document. This does not test an external API or run a device action.';
-    var nf = uniqueFindings(check.findings).length + (aiReview ? 1 : 0);
+    var nf = uniqueFindings((check.findings || []).concat(aiBehaviour())).length + (aiReview ? 1 : 0);
     $('rtab-check').textContent = nf ? 'Check (' + nf + ')' : 'Check';
     document.querySelectorAll('.sentence[data-spath]').forEach((function(el) {
       var s = check.sentences ? check.sentences[el.dataset.spath] : null;
@@ -17114,6 +17128,7 @@ function readyLight(l) {
     rb.hidden = !(S && S.runtimeUrl);
     if (!busy) rb.textContent = runLabel();
     paintWhere();
+    if (cur && cur.kind === 'draft' && !dirty && $('kind')) $('kind').textContent = kindWords('Draft');
     rb.classList.toggle('primary', whereNeedsSend);
     paintOverlayBar();
     var panel = $('panel-live');
@@ -17450,7 +17465,9 @@ function readyLight(l) {
       if (f.severity === 'block' || f.severity === 'warn') sec.setAttribute('data-state', f.severity);
     }));
     var info = new Map;
-    var onLines = (check.findings || []).filter(onALine);
+    var onLines = (check.findings || []).concat(aiBehaviour()).filter((function(f) {
+      return onALine(f) && f.code !== 'TIP_PREREQUISITE';
+    }));
     onLines.forEach((function(f) {
       var el = targetFor(f.path);
       if (!el) return;
@@ -17728,7 +17745,7 @@ function readyLight(l) {
         }
         if (a.disabled === true) return;
         if (a.type === 'exit' || a.type === 'return') {
-          ended = a.type === 'exit' ? 'EXIT RULE' : 'Return a value';
+          ended = a.type === 'exit' ? 'Exit Rule' : 'Return a value';
           return;
         }
         if (a.type === 'if') {
@@ -17768,7 +17785,7 @@ function readyLight(l) {
   function renderFindings() {
     var box = $('findings');
     box.textContent = '';
-    var all = uniqueFindings(check.findings);
+    var all = uniqueFindings((check.findings || []).concat(aiBehaviour()));
     var list = all.filter(onALine);
     var docList = all.filter((function(f) {
       return !onALine(f);
@@ -17785,12 +17802,15 @@ function readyLight(l) {
       }, 'AI'), 'Original request needs review'), h('p', {
         class: 'note warn'
       }, 'The rule document may pass Check while the AI draft does not cover everything you requested.'));
-      (assessment.findings || []).forEach((function(f) {
+      var asked = (assessment.findings || []).filter((function(f) {
+        return !f || f.code !== 'BEHAVIOUR_RETRIGGER';
+      }));
+      asked.forEach((function(f) {
         review.appendChild(h('p', {
           class: 'note warn'
         }, f.message || 'An original requirement was not covered.'));
       }));
-      if (assessment.ready === false && !(assessment.findings || []).length) review.appendChild(h('p', {
+      if (assessment.ready === false && !asked.length) review.appendChild(h('p', {
         class: 'note warn'
       }, 'The AI marked requirements unresolved. Review the original request before running this rule.'));
       if (assessment.checklistComplete === false) review.appendChild(h('p', {
@@ -18135,6 +18155,7 @@ function readyLight(l) {
       });
     }
     doc = clone(rule);
+    loadedDoc = JSON.stringify(doc);
     cur = {
       kind: kind,
       id: id,
@@ -18584,7 +18605,9 @@ function readyLight(l) {
   }
   var COLOUR_PRESETS = [ [ 'Red', 0, 100 ], [ 'Orange', 8, 100 ], [ 'Yellow', 17, 100 ], [ 'Green', 33, 100 ], [ 'Cyan', 50, 100 ], [ 'Blue', 67, 100 ], [ 'Purple', 75, 100 ], [ 'Pink', 92, 100 ], [ 'White', 0, 0 ] ];
   function colourWords(hue, sat, lvl) {
-    var hn = Number(hue) || 0, sn = Number(sat), ln = lvl === undefined || lvl === '' ? 100 : Number(lvl);
+    var stored = lvl !== undefined && lvl !== null && lvl !== '' && !isObj(lvl) && !isNaN(Number(lvl));
+    var lvVar = isObj(lvl) && typeof lvl.ref === 'string' ? refName(lvl.ref) : null;
+    var hn = Number(hue) || 0, sn = Number(sat), ln = stored ? Number(lvl) : 100;
     if (isNaN(sn)) sn = 100;
     var name;
     if (ln <= 0) name = 'off'; else if (sn <= 10) name = 'white'; else {
@@ -18600,7 +18623,8 @@ function readyLight(l) {
       name = (best || 'colour').toLowerCase();
       if (sn < 45) name = 'pale ' + name;
     }
-    if (ln < 100 && ln > 0) name += ', ' + Math.round(ln) + '% bright';
+    if (stored && ln > 0) name += ', level ' + Math.round(ln);
+    if (lvVar) name += ', level ' + lvVar;
     return name;
   }
   function hsvRgb(deg, s, v) {
@@ -18879,7 +18903,7 @@ function readyLight(l) {
             markDeleting(ruleId, false);
             if (!ok) renderHubList();
           }
-          if (op === 'runNow' || op === 'setBoolean') refreshValues();
+          if (op === 'runNow' || op === 'setBoolean' || op === 'run' && ok) refreshValues();
           if (op === 'remove' && ok && isObj(doc) && doc.id === ruleId) load(newRule(), 'new', null, '', null);
         } else if (elapsed >= 9e4) giveUp(); else watching = setTimeout(tick, watchDelay(elapsed));
       }), (function() {
@@ -22214,15 +22238,15 @@ function readyLight(l) {
     if (tipsOn && t.getAttribute('data-tip')) t.title = t.getAttribute('data-tip'); else t.removeAttribute('title');
   }), true);
   paintTips();
-  var FOLD_KEY = 'hai.editor.fold';
+  var FOLD_KEY = 'hai.editor.fold2';
   function foldRead() {
     try {
       var raw = localStorage.getItem(FOLD_KEY);
       if (raw) return JSON.parse(raw);
     } catch (e) {}
     return {
-      left: true,
-      right: false
+      left: false,
+      right: true
     };
   }
   function foldWrite(state) {
@@ -22289,7 +22313,7 @@ function readyLight(l) {
     toggleFold('left');
   }));
   paintFold();
-  var aiTimer = null, aiElapsedTimer = null, aiStartedAt = 0, aiMisses = 0;
+  var aiTimer = null, aiElapsedTimer = null, aiStartedAt = 0, aiMisses = 0, aiAskedText = '';
   function aiPaint() {
     var seconds = Math.floor((Date.now() - aiStartedAt) / 1e3);
     var elapsed = seconds < 60 ? seconds + ' seconds' : Math.floor(seconds / 60) + ' min ' + seconds % 60 + ' sec';
@@ -22589,16 +22613,76 @@ function readyLight(l) {
         return;
       }
       go.disabled = true;
-      aiStart(text, go);
+      aiStart(text, go, true);
     }));
     sheet(form);
     ta.focus();
   }
-  function aiStart(text, go) {
+  function aiQuestions(text, qs) {
+    var boxes = qs.map((function(q, i) {
+      var id = 'ai-q' + i;
+      return {
+        q: q,
+        input: h('input', {
+          type: 'text',
+          id: id,
+          autocomplete: 'off',
+          enterkeyhint: i === qs.length - 1 ? 'send' : 'next'
+        }),
+        id: id
+      };
+    }));
+    var go = h('button', {
+      type: 'submit',
+      class: 'btn primary'
+    }, 'Draft');
+    var anyway = h('button', {
+      type: 'button',
+      class: 'btn',
+      onclick: function() {
+        go.disabled = true;
+        anyway.disabled = true;
+        aiStart(text, anyway, false);
+      }
+    }, 'Draft anyway');
+    var form = h('form', {
+      class: 'sheet-box ai-form'
+    }, boxes.map((function(b) {
+      return h('div', {
+        class: 'ai-q'
+      }, h('label', {
+        for: b.id
+      }, b.q), b.input);
+    })), h('div', {
+      class: 'ai-actions'
+    }, go, anyway, h('button', {
+      type: 'button',
+      class: 'btn',
+      onclick: function() {
+        closeSheet();
+      }
+    }, 'Cancel')));
+    form.addEventListener('submit', (function(e) {
+      e.preventDefault();
+      var said = boxes.filter((function(b) {
+        return b.input.value.trim();
+      })).map((function(b) {
+        return b.q + ' ' + b.input.value.trim();
+      }));
+      go.disabled = true;
+      anyway.disabled = true;
+      aiStart((said.length ? text + '\n' + said.join('\n') : text).slice(0, 2e3), go, false);
+    }));
+    sheet(form);
+    if (boxes.length) boxes[0].input.focus();
+  }
+  function aiStart(text, go, clarify) {
+    aiAskedText = text;
     api('draft', {
       method: 'POST',
       body: {
-        request: text
+        request: text,
+        clarify: clarify === true
       }
     }).then((function(res) {
       closeSheet();
@@ -22643,6 +22727,10 @@ function readyLight(l) {
           return;
         }
         var out = res.outcome || {};
+        if (out.status === 'questions' && Array.isArray(out.questions) && out.questions.length) {
+          aiQuestions(aiAskedText, out.questions);
+          return;
+        }
         var failed = out.status === 'failed';
         var said = res.status || out.headline || out.message;
         if (said) toast(said, failed || !res.outcome); else if (failed) toast('The draft failed and the hub gave no reason.', true);
@@ -22854,7 +22942,10 @@ function readyLight(l) {
         words = 'not on the hub yet';
         if (S && S.runtimeUrl) send();
       } else if (!dirty && sameAsHub(d, r)) {
-        words = 'the same as version ' + r.version + ' on the hub';
+        chip = h('span', {
+          class: 'where-chip hub'
+        }, 'Hub version' + (r.version ? ' ' + r.version : ''));
+        words = '';
       } else {
         words = 'different from version ' + r.version + ' on the hub';
         send();
@@ -22875,7 +22966,7 @@ function readyLight(l) {
       }, 'Open the hub version'));
     }
     el.hidden = false;
-    el.className = 'where where-' + (k === 'installed' && !dirty ? 'hub' : 'draft') + (whereNeedsSend ? ' where-notlive' : '');
+    el.className = 'where where-' + (k === 'installed' && !dirty || k === 'draft' && r && !dirty && sameAsHub(d, r) ? 'hub' : 'draft') + (whereNeedsSend ? ' where-notlive' : '');
     el.appendChild(chip);
     el.appendChild(h('span', {
       class: 'where-words'

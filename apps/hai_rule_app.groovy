@@ -2267,14 +2267,14 @@ if (rec.doc.initialEvaluation == true) coreConsider(w, rec, [kind: 'initial'], 0
 coreLog(w, 'enabled', [rule: ruleId, stillPaused: rec.paused])
 corePersist(w)
 }
-void coreCancelRuns(Map w, String ruleId, Object exceptRun = null) {
+void coreCancelRuns(Map w, String ruleId, Object exceptRun = null, String why = 'timersCancelled') {
 Map rec = w.rules.get(ruleId)
 if (rec == null) return
 rec.queue.clear()
 new ArrayList(w.runs.values()).each { Map run ->
-if (run.rule == ruleId && run.id != exceptRun && run.status in ['running', 'waiting'] && run.inCancel != true) coreCancelRun(w, run, 'timersCancelled')
+if (run.rule == ruleId && run.id != exceptRun && run.status in ['running', 'waiting'] && run.inCancel != true) coreCancelRun(w, run, why)
 }
-coreLog(w, 'timersCancelled', [rule: ruleId])
+coreLog(w, 'timersCancelled', [rule: ruleId, why: why])
 corePersist(w)
 }
 void coreRuleControl(Map w, Map run, Map rec, Map doc, Map a, String path) {
@@ -2346,8 +2346,9 @@ rec?.running?.remove(run.id)
 coreLog(w, 'runCancelled', [run: run.id, rule: run.rule, why: why])
 coreReleaseHolds(w, run, 'cancelled: ' + why, true)
 if (((Map) run.cause)?.caller instanceof Map) coreSendAnswer(w, ((Map) run.cause).caller, [value: null, how: 'cancelled'])
-coreCancelSteps(w, run, rec)
+if (why in CORE_CANCEL_STEP_REASONS) coreCancelSteps(w, run, rec)
 }
+@Field static final List CORE_CANCEL_STEP_REASONS = ['requiredFalse', 'timersCancelled']
 void coreCancelSteps(Map w, Map run, Map rec) {
 if (run.background == true || run.inCancel == true) return
 List steps = (((Map) rec?.doc)?.onCancel ?: [])
@@ -2715,7 +2716,7 @@ Map doc = rec.doc
 if (doc.requiredExpression == null || doc.cancelOnFalse != true || ((Set) rec.running).isEmpty()) return false
 if (coreRequired(w, rec, null) == LOGIC_TRUE) return false
 coreLog(w, 'requiredFalse', [rule: rec.id])
-coreCancelRuns(w, rec.id as String)
+coreCancelRuns(w, rec.id as String, null, 'requiredFalse')
 return true
 }
 String coreGate(Map w, Map rec, boolean needFresh, Map cause) {
@@ -3392,20 +3393,23 @@ if (a.waitKind == 'until') { coreWaitStay(w, run, doc, 'p', a.predicate, a.stays
 Map ev = eo
 if (ev.disabled == true || run.wait?.token != pending.token) return
 if (ev.kind == 'duration') coreWaitStay(w, run, doc, i.toString(), ev.predicate, ev.seconds as long)
-if (ev.kind != 'schedule') return
+if (ev.kind == 'schedule') coreWaitArmSchedule(w, run, doc, ev, i)
+}
+}
+void coreWaitArmSchedule(Map w, Map run, Map doc, Map ev, int i) {
+Map pending = run.wait
 LocalDateTime next = coreNextScheduled(w, doc, ev, coreLocal(w, coreNow(w)).toLocalDateTime())
 Map occ = next == null ? null : timeResolveOccurrence(next, coreZone(w))
 if (occ == null || occ.status == TIME_UNRESOLVABLE) return
 coreSchedule(w, [at: ((ZonedDateTime) occ.instant).toInstant().toEpochMilli(), kind: 'waitEvent', run: run.id,
 token: "${pending.token}.e${i}".toString(), wait: pending.token, key: i.toString(), epoch: run.epoch])
 }
-}
 void coreWaitStay(Map w, Map run, Map doc, String key, Map predicate, long seconds) {
 Map pending = run.wait
 Map stays = pending.stays
 Map st = stays.get(key)
 Map out = logicEvaluate(predicate) { Map node, String p -> coreLeaf(w, doc, node, true, run.cause) }
-if (out.value != LOGIC_TRUE) {
+if (out.value != LOGIC_TRUE || (coreWaitEventHeard(run, doc, key) && !coreWaitEventGate(w, run, key, true))) {
 if (st != null) {
 stays.remove(key)
 Closure cancel = corePort(w, 'cancel')
@@ -3433,7 +3437,28 @@ Map predicate = (ev == null ? a.predicate : ev.predicate)
 long seconds = (ev == null ? a.staysSeconds : ev.seconds) as long
 Map out = logicEvaluate(predicate) { Map node, String p -> coreLeaf(w, doc, node, true, run.cause) }
 if ((st.restartEpoch as int) != coreEpoch(w) || out.value != LOGIC_TRUE) { coreWaitStay(w, run, doc, t.key as String, predicate, seconds); return }
+if (!coreWaitEventGate(w, run, t.key as String)) {
+if (coreWaitEventHeard(run, doc, t.key as String)) coreWaitStay(w, run, doc, t.key as String, predicate, seconds)
+return
+}
 coreWaitSeen(w, run, t.key as String, null)
+}
+boolean coreWaitEventHeard(Map run, Map doc, String key) {
+if (key == null || key == 'p' || !key.isInteger()) return false
+Map a = ((Map) run.wait)?.action
+Map ev = a?.events instanceof List ? ((List) a.events)[key as int] : null
+return ev?.condition instanceof Map && coreConditionHeard(doc, ev.condition)
+}
+boolean coreWaitEventGate(Map w, Map run, String key, boolean quiet = false) {
+if (key == null || key == 'p') return true
+Map a = ((Map) run.wait)?.action
+Map ev = a?.events instanceof List && key.isInteger() ? ((List) a.events)[key as int] : null
+if (ev?.condition == null) return true
+Map doc = ((Map) w.rules.get(run.rule)).doc
+Map out = logicEvaluate((Map) ev.condition) { Map node, String p -> coreLeaf(w, doc, node, run.recovering == true, run.cause, run) }
+if (out.value == LOGIC_TRUE) return true
+if (!quiet) coreLog(w, 'waitEventGated', [run: run.id, key: key, value: out.value])
+return false
 }
 void coreWaitSeen(Map w, Map run, String key, Map said) {
 Map pending = run.wait
@@ -3474,7 +3499,7 @@ coreWake(w, run, (String) pending.token, 'event')
 Map ev = eo
 if (run.wait?.token != pending.token || ev.disabled == true) return
 if (ev.kind == 'duration') coreWaitStay(w, run, doc, i.toString(), ev.predicate, ev.seconds as long)
-else if (ev.kind != 'schedule' && coreTriggerMatches(w, rec, ev, -1, adm)) coreWaitSeen(w, run, i.toString(), coreEventSaid(event, [kind: event.kind]))
+else if (ev.kind != 'schedule' && coreTriggerMatches(w, rec, ev, -1, adm) && coreWaitEventGate(w, run, i.toString())) coreWaitSeen(w, run, i.toString(), coreEventSaid(event, [kind: event.kind]))
 }
 } else if (pending.kind == 'until' && a.staysSeconds != null) {
 coreWaitStay(w, run, doc, 'p', a.predicate, a.staysSeconds as long)
@@ -4348,7 +4373,8 @@ return
 }
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, doc, node, true) }
 String v = out.value as String
-if (v == LOGIC_TRUE) {
+boolean condOk = v != LOGIC_TRUE || coreDurationCondition(w, doc, trig)
+if (v == LOGIC_TRUE && condOk) {
 if (iv == null) coreDurationArm(w, rec, trig, ti)
 else coreArmFreshness(w, rec, trig.predicate, ti, iv)
 return
@@ -4357,14 +4383,31 @@ if (iv != null) {
 coreLog(w, v == LOGIC_UNKNOWN ? 'continuityBroken' : 'durationCancelled', [rule: rec.id, trigger: ti])
 }
 durations.remove(ti.toString())
-((Map) rec.durations).remove("fired:${ti}".toString())
+if (v != LOGIC_TRUE) ((Map) rec.durations).remove("fired:${ti}".toString())
+}
+boolean coreDurationCondition(Map w, Map doc, Map trig) {
+if (!(trig.condition instanceof Map) || !coreConditionHeard(doc, trig.condition)) return true
+return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeaf(w, doc, node, false) }.value == LOGIC_TRUE
+}
+boolean coreConditionHeard(Map doc, Map node) {
+if (node == null) return true
+if (node.of instanceof List) return ((List) node.of).every { it instanceof Map && coreConditionHeard(doc, it) }
+if (node.of instanceof Map) return coreConditionHeard(doc, node.of)
+if (node.value instanceof Map) return false
+if (node.type == 'deviceAttribute') return node.attribute != null && (node.ref != null || node.refs instanceof List)
+if (node.type == 'hsmStatus') return true
+if (node.type == 'variable') {
+Map ref = ((Map) (doc.refs ?: [:])).get(node.ref)
+return ref?.scope == 'hub' || (ref?.id as String)?.startsWith(HUB_VARIABLE_PREFIX)
+}
+return false
 }
 void coreDurationArm(Map w, Map rec, Map trig, int ti) {
 Map doc = rec.doc
 if (trig.disabled == true) return
 if (((Map) rec.durations).containsKey("fired:${ti}".toString())) return
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, doc, node, true) }
-if (out.value != LOGIC_TRUE) return
+if (out.value != LOGIC_TRUE || !coreDurationCondition(w, doc, trig)) return
 if (doc.requiredExpression != null && coreRequired(w, rec, null) != LOGIC_TRUE) return
 String token = coreNewToken(w)
 long deadline = coreNow(w) + ((trig.seconds as long) * 1000L)
@@ -4459,6 +4502,7 @@ if (iv == null || iv.token != timer.token) return
 Map trig = ((List) rec.doc.triggers)[timer.trigger as int]
 Map out = logicEvaluate((Map) trig.predicate) { Map node, String p -> coreLeaf(w, rec.doc, node, true) }
 ((Map) rec.durations).remove(timer.trigger?.toString())
+if (out.value == LOGIC_TRUE && !coreDurationCondition(w, rec.doc, trig)) out = [value: LOGIC_FALSE]
 if (out.value != LOGIC_TRUE) {
 coreLog(w, 'durationLapsed', [rule: rec.id, value: out.value]); return
 }
@@ -4527,9 +4571,8 @@ List coreTimeSinceKeys(Map rec) {
 Map doc = rec.doc
 if (rec.tsKeysFor == doc.hashCode()) return rec.tsKeys
 List keys = []
-List stack = [doc.conditions]
-((List) (doc.actions ?: [])).each { stack << it }
-((List) (doc.onFailure ?: [])).each { stack << it }
+List stack = []
+doc.each { Object k, Object v -> if (k != 'refs' && (v instanceof Map || v instanceof List)) stack << v }
 while (!stack.isEmpty()) {
 Object o = stack.pop()
 if (o instanceof List) { stack.addAll((List) o); continue }
@@ -4608,7 +4651,13 @@ case 'waitStay':
 Map run = w.runs.get(t.run)
 if (run == null || run.status != 'waiting' || run.wait?.token != t.wait || !coreRunLive(w, run)) break
 if (t.kind == 'waitStay') coreWaitStayDue(w, run, t)
-else coreWaitSeen(w, run, t.key as String, null)
+else if (coreWaitEventGate(w, run, t.key as String)) coreWaitSeen(w, run, t.key as String, null)
+else {
+if (run.status == 'waiting' && run.wait?.token == t.wait && (t.key as String).isInteger()) {
+Map wev = ((List) ((Map) ((Map) run.wait).action).events)[t.key as int]
+if (wev?.kind == 'schedule') coreWaitArmSchedule(w, run, ((Map) w.rules.get(run.rule)).doc, wev, t.key as int)
+}
+}
 break
 case 'verify':
 coreVerify(w, t)
@@ -5203,7 +5252,7 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final String SHADOW_DONE_EVENT = 'haiShadowDone'
 @Field static final int SHADOW_RUNS = 20
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '3e1ae15252395c2f'
+@Field static final String RT_CHILD_BUILD = '0c39d80df75edd99'
 @Field static final long RT_GRACE_MS = 30000L
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
@@ -5404,8 +5453,8 @@ rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && 
 rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
 if (waitsFor) out << [RT_LOCATION, RT_RETURN_EVENT]
 if (waits) {
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out, doc) }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out, doc) }
 }
 return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
 }
@@ -5431,6 +5480,9 @@ if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIAB
 }
 ((List) (doc.triggers ?: [])).each { Object t ->
 if (t instanceof Map && ((Map) t).kind == 'duration') rtLeafSlots((Map) ((Map) t).predicate, idOf, out)
+if (t instanceof Map && ((Map) t).kind == 'duration' && ((Map) t).condition instanceof Map && coreConditionHeard(doc, ((Map) t).condition)) {
+rtLeafSlots((Map) ((Map) t).condition, idOf, out)
+}
 }
 if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'mode' }) out << [RT_LOCATION, 'mode']
 ((List) (doc.triggers ?: [])).each { Object t ->
@@ -5462,7 +5514,7 @@ m.values().each { if (it instanceof Map) hubVars(it) }
 }
 node.values().each { if (it instanceof Map) hubVars(it) }
 }
-void rtWaitSlots(Map a, Closure idOf, Set out) {
+void rtWaitSlots(Map a, Closure idOf, Set out, Map rtSlotDoc = [:]) {
 if (a.type != 'wait') return
 if (a.waitKind == 'forEvent') {
 String dev = idOf(a.ref)
@@ -5479,6 +5531,7 @@ if (ev.kind == 'button' && dev != null) (ev.action ? [ev.action] : RT_BUTTON_EVE
 if (ev.kind == 'hubVariable' && dev != null && dev.startsWith(HUB_VARIABLE_PREFIX)) out << [dev, CORE_VARIABLE_ATTRIBUTE]
 if (ev.kind == 'mode') out << [RT_LOCATION, 'mode']
 if (ev.kind == 'duration') rtLeafSlots((Map) ev.predicate, idOf, out)
+if (ev.kind == 'duration' && ev.condition instanceof Map && coreConditionHeard(rtSlotDoc, ev.condition)) rtLeafSlots((Map) ev.condition, idOf, out)
 }
 }
 }
@@ -6261,7 +6314,7 @@ Closure idOf = { Object key -> ((Map) refs.get(key))?.id as String }
 Set out = [] as Set
 live.each { Object r ->
 Map wt = ((Map) r).wait
-if (wt?.action instanceof Map) rtWaitSlots((Map) wt.action, idOf, out)
+if (wt?.action instanceof Map) rtWaitSlots((Map) wt.action, idOf, out, rec.doc)
 if (wt?.kind == 'forReturn') out << [RT_LOCATION, RT_RETURN_EVENT]
 }
 return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
@@ -7222,7 +7275,7 @@ String why = coreRunNow(w, id, 'a person')
 if (why != null) return [ok: false, code: 'NOT_AVAILABLE', message: rtRunNotSaid(why),
 paused: rec.paused, disabled: rec.disabled]
 break
-case 'cancelRuns': coreCancelRuns(w, id); rtDropEndedJobs(ctx); break
+case 'cancelRuns': coreCancelRuns(w, id, null, 'stopped'); rtDropEndedJobs(ctx); break
 case 'setBoolean':
 if (!(arg in ['true', 'false'])) return [ok: false, code: 'NOT_A_BOOLEAN']
 coreSetRuleBoolean(w, id, arg == 'true', 'an end point', 1); break
