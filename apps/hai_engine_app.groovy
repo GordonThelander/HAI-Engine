@@ -103,7 +103,7 @@ path('/endpoint/variables/:name/:value') { action: [GET: 'endpointVariableGet', 
 '/endpoint/variables/:name/:value' : 'endpoint'
 ]
 def installed() { haiApproveAllOnce(); haiInit() }
-def updated() { engineKeySweep(); haiWeatherApprove(); haiNoteDeclined(); try { haiApproveNewDevices(false) } catch (Exception e) { log.warn "HAI Engine: new devices not checked: ${e.message}" }; haiLogsSchedule(); haiInit(); haiEverydayFollow(); if (state.haiApproveAll instanceof Map && state.haiApproveAll.seen != true) { Map m = new LinkedHashMap((Map) state.haiApproveAll); m.seen = true; state.haiApproveAll = m } }
+def updated() { engineKeySweep(); if (state.engineSpendStop && settings.engineSpendLimitConfirmUsd != null) engineClearSpendStop(); haiWeatherApprove(); haiNoteDeclined(); try { haiApproveNewDevices(false) } catch (Exception e) { log.warn "HAI Engine: new devices not checked: ${e.message}" }; haiLogsSchedule(); haiInit(); haiEverydayFollow(); if (state.haiApproveAll instanceof Map && state.haiApproveAll.seen != true) { Map m = new LinkedHashMap((Map) state.haiApproveAll); m.seen = true; state.haiApproveAll = m } }
 void haiApproveAllOnce() {
 if (state.haiApproveAll != null) return
 if (((List) (settings.runtimeAllowDevices ?: [])).size() > 0) { state.haiApproveAll = [skipped: true, at: now()]; return }
@@ -469,6 +469,7 @@ return [text: text, fill: fill, part: { String part, Map more = [:] -> editorHel
 }
 void haiKeyTestIfNew() {
 String typed = (settings.engineApiKey as String)?.trim()
+if (typed && !engineKeyLooksValid(typed)) { app.removeSetting('engineApiKey'); engineKeyRefused(typed.length()); return }
 if (!typed) return
 String mark = "${typed.length()}:${typed.length() > 4 ? typed[-4..-1] : ''}".toString()
 if (state.engineKeyTestedMark != mark) { state.engineKeyTestedMark = mark; engineTestApiKey() }
@@ -510,6 +511,8 @@ if (haiPending) pageHelp('editor-not-yet').each { paragraph it }
 pageHelp('editor-no-oauth').each { paragraph it }
 }
 haiNoticeLines(hp).each { paragraph it }
+String aiNote = engineAiNoticeLine()
+if (aiNote) paragraph aiNote
 }
 String haiNewer = haiNewerVersion()
 if (haiNewer) {
@@ -700,6 +703,8 @@ section() {
 String keyLost = engineKeyLostLine()
 if (keyLost) paragraph "<b>${esc(keyLost)}</b>".toString()
 else if (!engineHasKey()) pageHelp('ai-optional').each { paragraph it }
+String aiNote = engineAiNoticeLine()
+if (aiNote) paragraph aiNote
 input 'engineApiKey', 'password', required: false, submitOnChange: true,
 title: state.engineKeyTail && !keyLost ? "Claude API key - one ending ...${state.engineKeyTail} is stored. Type a new one to replace it.".toString()
 : 'Claude API key (stored on this hub only)'
@@ -834,7 +839,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.6'
+@Field static final String ENGINE_APP_VERSION = '1.0.7'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -1052,7 +1057,7 @@ return out
 }
 Map engineOpts(Map extra = [:]) {
 Map o = [now: now(), zone: location.timeZone.ID, effort: settings.engineEffort ?: 'high', activeRule: null,
-sun: engineSun()]
+sun: engineSun(), engineVersion: ENGINE_APP_VERSION]
 try { if (location.latitude != null && location.longitude != null) { o.lat = location.latitude as double; o.lon = location.longitude as double } }
 catch (Exception e) { }
 o.putAll(extra)
@@ -1094,12 +1099,29 @@ return new String(out, 'UTF-8')
 }
 void engineKeySweep() {
 String entered = settings.engineApiKey as String
-if (entered != null && !entered.trim().isEmpty()) {
+if (entered != null && !entered.trim().isEmpty() && !engineKeyLooksValid(entered.trim())) {
+engineKeyRefused(entered.trim().length())
+} else if (entered != null && !entered.trim().isEmpty()) {
 engineKeyStore(entered.trim())
 state.engineKeyTail = entered.trim().length() > 4 ? entered.trim()[-4..-1] : null
 if (state.engineKeyTest?.fault == 'key') state.engineKeyTest = null
 }
 if (settings.containsKey('engineApiKey')) app.removeSetting('engineApiKey')
+}
+boolean engineKeyLooksValid(String s) {
+return s != null && s ==~ /sk-ant-[A-Za-z0-9_\-]{30,}/
+}
+void engineKeyRefused(int length) {
+log.warn "HAI Engine: the Claude API key box held ${length} characters that are not a Claude API key (they start sk-ant-); ignored, and the stored key was kept"
+String kept = state.engineKeyTail ? " Your stored key ending ...${state.engineKeyTail} was kept.".toString() : ''
+engineAiNoticeSet("HAI ignored what was in the Claude API key box: it was not a Claude API key (those start sk-ant-), most likely a password your browser filled in.${kept}".toString())
+}
+void engineAiNoticeSet(String text) { state.engineAiNotice = [text: text, at: now()] }
+String engineAiNoticeLine() {
+Map n = state.engineAiNotice
+if (!n) return null
+if (now() - ((n.at ?: 0L) as long) > 3600000L) { state.remove('engineAiNotice'); return null }
+return "<b>${esc(n.text as String)}</b>".toString()
 }
 void engineKeyStore(String plain) {
 String enc = null
@@ -1116,7 +1138,7 @@ if (state.engineKeyMasked) return engineKeyUnmask(state.engineKeyMasked as Strin
 return 'missing'
 }
 String engineKeyLostLine() {
-if (!state.engineKeyTail || (settings.engineApiKey as String)?.trim()) return null
+if (!state.engineKeyTail || engineKeyLooksValid((settings.engineApiKey as String)?.trim())) return null
 String st = engineKeyState()
 if (st == 'readable') return null
 return st != 'missing'
@@ -1125,7 +1147,7 @@ return st != 'missing'
 }
 String engineKey() {
 String entered = settings.engineApiKey as String
-if (entered != null && !entered.trim().isEmpty()) return entered.trim()
+if (engineKeyLooksValid(entered?.trim())) return entered.trim()
 if (state.engineKeyEnc) {
 try { return decrypt(state.engineKeyEnc as String) as String }
 catch (Throwable t) {
@@ -1141,7 +1163,7 @@ boolean engineHasKey() { return engineKey() != null }
 Map haiAiStatus() {
 return editorAiStatus(engineHasKey(), state.engineKeyTest, state.engineSpendStop, settings.engineSpendLimitUsd)
 }
-void engineDraft(Map base = null) {
+void engineDraft(Map base = null, boolean clarify = false) {
 state.engineDraftResult = null
 filedPut('engineOutcome', null)
 filedPut('engineAmendment', null)
@@ -1172,7 +1194,9 @@ filedPut('engineAmendment', [generation: generation, basedOn: [ruleHash: jsonHas
 unschedule('engineResend')
 Map authorOptions = [generation: generation, budgetUsd: Math.max(0.0d, remaining)]
 if (base != null) authorOptions.activeRule = base
+if (clarify && base == null) authorOptions.clarify = true
 try { inv.ruleIndex = engineRuleIndex(inv) } catch (Throwable t) { log.warn "HAI Engine: the rule list for drafting was read without devices (${t.message})" }
+try { inv.everyday = everydayValues(haiEverydayLevels()) } catch (Throwable t) { log.warn "HAI Engine: Everyday words were not passed to drafting (${t.message})" }
 ENGINE_DRAFT_INV.put(app.id.toString(), [generation: generation.toString(), inv: inv])
 Map session = checkerCall([op: 'draftStart', request: (settings.engineRequest ?: '') as String, inv: inv, opts: engineOpts(authorOptions)])
 if (session.checkerError) {
@@ -1264,7 +1288,7 @@ Map changePaths = [added: ((List) (rawDiff.added ?: [])).collect { ((Map) it).pa
 removed: ((List) (rawDiff.removed ?: [])).collect { ((Map) it).path },
 changed: ((List) (rawDiff.changed ?: [])).collect { ((Map) it).path }]
 filedPut('engineAmendment', [generation: amendment.generation, basedOn: amendment.basedOn,
-rule: rule, ruleHash: proposal.ruleHash, ready: proposal.ready,
+rule: rule, ruleHash: proposal.ruleHash, ready: proposeClean(proposal),
 findings: ((List) (proposal.findings ?: [])).take(12),
 changePaths: changePaths])
 }
@@ -1389,11 +1413,13 @@ settings.engineSpendLimitConfirmUsd)
 app.removeSetting('engineSpendLimitConfirmUsd')
 if (refused != null) {
 state.engineStatus = "The spending stop was not cleared: ${refused}.".toString()
+engineAiNoticeSet(state.engineStatus as String)
 return
 }
 haiInfo "HAI Engine: spending stop cleared (${state.engineSpendStop.reason})"
 state.engineSpendStop = null
 state.engineStatus = 'The spending stop was cleared. The amount already counted still applies.'
+engineAiNoticeSet(state.engineStatus as String)
 }
 double engineSpendNow() {
 double current = (((Map) (engineSessionMark() ?: [:])).committedUsd ?: 0.0d) as double
@@ -1539,14 +1565,14 @@ Map engineRemember(Map proposal, Map rule = null, boolean needsFixing = false, D
 Map receipt = null) {
 List kept = (filed('proposals') ?: [])
 kept.removeAll { it.evidenceId == proposal.evidenceId }
-Map row = [evidenceId: proposal.evidenceId, ruleHash: proposal.ruleHash, ready: proposal.ready, at: now(),
+Map row = [evidenceId: proposal.evidenceId, ruleHash: proposal.ruleHash, ready: proposal.ready, clean: proposeClean(proposal), at: now(),
 name: (proposal.rendering ?: [''])[0], source: proposal.inputs?.source]
 if (receipt != null) row.receipt = receipt
 kept.add(0, row)
 List proposals = kept.take(ENGINE_MAX_PROPOSALS)
 filedPut('proposals', proposals)
 Set listed = proposals.collect { it.evidenceId } as Set
-List rules = editorKeepProposalRule((List) (filed('proposalRules') ?: []), proposal, rule, now())
+List rules = editorKeepProposalRule((List) (filed('proposalRules') ?: []), proposal, rule, now(), ENGINE_APP_VERSION)
 List keptRules = rules.findAll { listed.contains(it.evidenceId) }
 filedPut('proposalRules', keptRules)
 if (!keptRules.any { it.evidenceId == proposal.evidenceId }) {
@@ -1565,7 +1591,7 @@ else if (!same.isEmpty()) body.name = "${rule.name ?: rule.id} (AI proposal)".to
 }
 if (needsFixing) body.needsFixing = true
 if (costUsd != null) body.aiDraftUsd = Math.round(costUsd * 10000d) / 10000d
-saved = editorSave(groovy.json.JsonOutput.toJson(body), store, now())
+saved = editorSave(groovy.json.JsonOutput.toJson(body), store, now(), ENGINE_APP_VERSION)
 } catch (Exception ex) {
 log.warn "HAI Engine: AI draft could not be saved: ${ex.message}"
 return [error: 'HAI could not save the AI draft. No draft was saved.']
@@ -1928,7 +1954,7 @@ Map mcpControlOff() {
 return [error: "Putting rules on the hub, starting, stopping, pausing and running them is turned off for AI assistants. The owner can turn on 'Let the assistant put rules on the hub and start, stop, pause and run them' on the HAI Engine page."]
 }
 Map mcpProposalReceipt(Map out, Map rule) {
-if (out?.ready != true || ((Map) (out.validation ?: [:])).activatable != true || ((Map) (out.validation ?: [:])).complete == false) return null
+if (!proposeClean(out) || ((Map) (out.validation ?: [:])).activatable != true || ((Map) (out.validation ?: [:])).complete == false) return null
 if (!((List) (out.activationBlockers ?: [])).isEmpty() || !(out.ruleHash instanceof String)) return null
 return editorCheckReceipt(rule, out.ruleHash as String)
 }
@@ -1938,7 +1964,9 @@ if (!(args.evidenceId instanceof String) || !args.evidenceId) return [error: 'ev
 Map proposal = ((List) (filed('proposals') ?: [])).find { it instanceof Map && ((Map) it).evidenceId == args.evidenceId }
 Map kept = ((List) (filed('proposalRules') ?: [])).find { it instanceof Map && ((Map) it).evidenceId == args.evidenceId }
 if (proposal == null || !(kept?.rule instanceof Map)) return [error: "there is no checked rule with evidence ${args.evidenceId}; check it with hai_propose_rule first".toString()]
-if (proposal.ready != true) return [error: 'that check found the rule not ready; fix what it reported and check it again', evidenceId: args.evidenceId]
+if (proposal.ready != true || proposal.clean != true) {
+return [error: 'that check did not find the rule ready to put on: something blocks it, its requirements do not cite every part of it, or a scenario could not be simulated; fix what it reported and check it again', evidenceId: args.evidenceId]
+}
 String start = args.start instanceof String ? (String) args.start : null
 if (start != null && !(start in RT_ARRIVE_STATES)) return [error: 'start must be running, paused or stopped']
 Map rule = kept.rule
@@ -2789,7 +2817,7 @@ Map own = haiRuleOwnVariables(rule)
 if (own != null) inv.ruleVariables = own
 Map options = engineOpts([withCheck: true])
 options.checker = { Map r -> checkerCall(r) }
-Map c = editorApi('check', [body: [rule: rule], params: [:]], [drafts: [], proposals: [], proposalRules: []], inv, options)
+Map c = editorApi('check', [body: groovy.json.JsonOutput.toJson([rule: rule]), params: [:]], [drafts: [], proposals: [], proposalRules: []], inv, options)
 if (c?.status != 200 || !(c.body instanceof Map)) return
 Map checked = c.body
 if (c.receiptable == true && c.rule instanceof Map) checked.receipt = editorCheckReceipt((Map) c.rule, checked.ruleHash as String)
@@ -3284,7 +3312,7 @@ out = [status: 413, body: [ok: false, error: 'BASE_TOO_LARGE', message: "The exi
 app.updateSetting('engineRequest', [type: 'text', value: text])
 state.engineStatus = null
 long before = (state.engineGeneration ?: 0L) as long
-engineDraft(body.base instanceof Map ? body.base : null)
+engineDraft(body.base instanceof Map ? body.base : null, body.clarify == true)
 boolean started = ((state.engineGeneration ?: 0L) as long) > before &&
 engineSessionMark() != null &&
 engineSessionMark().generation?.toString() == state.engineGeneration?.toString()
@@ -3305,6 +3333,7 @@ boolean working = engineDrafting()
 Map stored = working ? null : filed('engineOutcome')
 Map outcome = stored == null ? null :
 [ready: stored.ready, headline: stored.headline, message: stored.message, status: stored.status]
+if (stored?.status == 'questions') outcome.questions = stored.questions
 if (saved?.error) outcome = [status: 'failed', message: saved.error]
 else if (outcome?.status == 'failed' && saved?.draftId) {
 outcome.message = ('The AI\'s rule did not pass HAI\'s checks, even after one correction. It is saved as a draft ' +
@@ -4083,18 +4112,6 @@ out << (r.failed ? "Rule Machine rule ${r.rmName ?: r.rmId} was deleted. HAI tri
 "never been switched over, and could not (${r.failed}); delete it from the editor."
 : "Rule Machine rule ${r.rmName ?: r.rmId} was deleted, so its stopped HAI copy ${r.name}, which had never been " +
 "switched over, was removed ${runtimeClock().call(r.at as long)}.").toString()
-}
-List gone = (state.runtimeRmGone ?: [])
-if (gone.isEmpty()) return out
-pairs.each { Object k, Object v ->
-Map p = v
-String rmId = (p?.rmId ?: k) as String
-if (!gone.contains(rmId) || p.haiRuleId == null || p.phase != 'switched') return
-Map e = rtEntry(pp, p.haiRuleId as String)
-if (e == null || e.state == 'removed') return
-String name = (rtIndexStored(pp, e)?.name ?: p.haiRuleId) as String
-out << ("Rule Machine rule ${p.rmName ?: rmId} has been deleted. Its HAI copy ${name} was switched over and is the live " +
-'rule, so it stays; nothing was removed.').toString()
 }
 return out
 }
@@ -5658,14 +5675,30 @@ if (ref?.name != null) out << (ref.name as String)
 if (node?.value instanceof String) out << (node.value as String)
 return out.unique()
 }
+boolean coreConditionHeard(Map doc, Map node) {
+if (node == null) return true
+if (node.of instanceof List) return ((List) node.of).every { it instanceof Map && coreConditionHeard(doc, it) }
+if (node.of instanceof Map) return coreConditionHeard(doc, node.of)
+if (node.value instanceof Map) return false
+if (node.type == 'deviceAttribute') return node.attribute != null && (node.ref != null || node.refs instanceof List)
+if (node.type == 'hsmStatus') return true
+if (node.type == 'variable') {
+Map ref = ((Map) (doc.refs ?: [:])).get(node.ref)
+return ref?.scope == 'hub' || (ref?.id as String)?.startsWith(HUB_VARIABLE_PREFIX)
+}
+return false
+}
 @Field static final List RENDER_COLOURS = [['red', 0], ['orange', 8], ['yellow', 17], ['green', 33],
 ['cyan', 50], ['blue', 67], ['purple', 75], ['pink', 92]]
-String rColourWords(List args) {
+String rColourWords(List args, Map doc = null) {
 if (!args) { return '?' }
-if (args[0] instanceof Map) { Map c = args[0]; args = [c.hue, c.saturation, c.level].findAll { it != null } }
+if (args[0] instanceof Map && ((Map) args[0]).ref == null) { Map c = args[0]; args = [c.hue, c.saturation, c.level] }
+Object lv = args.size() > 2 ? args[2] : null
+String lvVar = lv instanceof Map && ((Map) lv).ref != null ? (doc != null ? rName(doc, ((Map) lv).ref) : (((Map) lv).ref as String)) : null
 BigDecimal hue = (args[0] instanceof Number) ? ((Number) args[0]) as BigDecimal : 0G
 BigDecimal sat = (args.size() > 1 && args[1] instanceof Number) ? ((Number) args[1]) as BigDecimal : 100G
-BigDecimal lvl = (args.size() > 2 && args[2] instanceof Number) ? ((Number) args[2]) as BigDecimal : 100G
+boolean stored = args.size() > 2 && args[2] instanceof Number
+BigDecimal lvl = stored ? ((Number) args[2]) as BigDecimal : 100G
 String name
 if (lvl <= 0G) {
 name = 'off'
@@ -5681,7 +5714,8 @@ if (d < bestD) { bestD = d; best = (String) p[0] }
 }
 name = sat < 45G ? ('pale ' + best) : best
 }
-if (lvl > 0G && lvl < 100G) { name = name + ', ' + Math.round(lvl as double) + '% bright' }
+if (stored && lvl > 0G) { name = name + ', level ' + Math.round(lvl as double) }
+if (lvVar != null) name = name + ', level ' + lvVar
 return name
 }
 @Field static final Map RENDER_COMMANDS = [
@@ -5868,9 +5902,11 @@ String op = (t.op ?: 'is') == 'is' ? '' : ((RENDER_OPS[t.op] ?: t.op) as String)
 return "${who} ${all ? 'report' : 'reports'} ${rAttr(t.attribute)} ${op}${rUnitSaid(t.attribute, t.value)}${disc}".toString()
 }
 String rWaitEvents(Map doc, Map a) {
-List evs = ((List) (a.events ?: [])).findAll { !(it instanceof Map && ((Map) it).disabled == true) }.collect { renderTrigger(doc, it) }
-if (evs.size() == 1) return "until ${evs[0]}".toString()
-return "${a.match == 'all' ? 'until all of these have happened, each at least once' : 'for any of these'}: ${evs.join('; ')}".toString()
+List live = ((List) (a.events ?: [])).findAll { !(it instanceof Map && ((Map) it).disabled == true) }
+Closure modeShort = { Map e -> e.kind == 'mode' && e.to && e.condition == null }
+List evs = live.collect { Map e = it; modeShort(e) ? "mode ${((List) e.to).join(' or ')}".toString() : renderTrigger(doc, e) }
+if (evs.size() == 1) return modeShort((Map) live[0]) ? " ${evs[0]}".toString() : ": ${evs[0]}".toString()
+return " ${a.match == 'all' ? 'all' : 'any'} of: ${evs.join('; ')}".toString()
 }
 @Field static final Map RENDER_NOT_OPS = [
 is: 'is not', isNot: 'is', above: 'is not above', below: 'is not below', atLeast: 'is not at least', atMost: 'is not at most',
@@ -5880,10 +5916,6 @@ contains: 'does not contain', matches: 'does not match', isEmpty: 'is not empty'
 zigbeeOn: 'Zigbee coming on', zwaveCrashed: 'a Z-Wave crash', sunrise: 'sunrise', sunset: 'sunset', sunriseTime: 'a new sunrise time',
 sunsetTime: 'a new sunset time', lowMemory: 'low memory']
 String rArticle(String w) { return (w ?: '') ==~ /(?i)^[aeiou].*/ ? 'an' : 'a' }
-String rPassed(Object seconds) {
-String s = rSeconds(seconds)
-return "${s} ${s.startsWith('1 ') ? 'has' : 'have'} passed".toString()
-}
 String rWhose(Map doc, Object key, Object attribute) {
 Map ref = ((Map) (doc.refs ?: [:])).get(key)
 if (attribute == null) return "${rName(doc, key)} (no reading chosen)".toString()
@@ -5913,7 +5945,7 @@ return "${cmd}${args ? ' ' + args.collect { it == null ? '?' : it }.join(', ') :
 String rRules(Map doc, Object keys) {
 List names = ((List) (keys instanceof List ? keys : [])).collect { Object k ->
 Map ref = ((Map) (doc.refs ?: [:])).get(k)
-ref?.kind == 'self' ? 'this rule' : ref?.kind == 'rmRule' ? "Rule Machine rule ${ref.name ?: ref.id}".toString() : rName(doc, k)
+ref?.kind == 'self' ? 'this rule' : ref?.kind == 'rmRule' ? "${ref.name ?: ref.id}".toString() : rName(doc, k)
 }
 return names.isEmpty() ? '(no rule chosen)' : names.size() == 1 ? names[0] : names[0..-2].join(', ') + ' and ' + names[-1]
 }
@@ -5940,15 +5972,10 @@ return "Set ${who} to follow the device that started the run: ${a.attribute == '
 }
 String renderRepeatHead(Map doc, Map a, boolean rm = false) {
 String every = a.everySeconds != null ? "every ${rSeconds(a.everySeconds)}" : ''
-if (a.repeatKind == 'every') return "${rm ? 'REPEAT' : 'Repeat'} ${every}, ${a.times != null ? a.times + ' times' : 'until stopped'}".toString()
+if (a.repeatKind == 'every') return "Repeat ${every}, ${a.times != null ? a.times + ' times' : 'until stopped'}".toString()
 String cond = renderCondition(doc, a.condition)
-if (rm) {
-String head = a.repeatKind == 'while' ? "REPEAT WHILE ${rBracketed(cond)} (checked before each pass)" : "REPEAT UNTIL ${rBracketed(cond)} (checked before each pass after the first)"
-return "${head}${every ? ', ' + every : ''}; if it cannot be checked, the rule's error handling applies".toString()
-}
-cond = rUnbracketed(cond)
-String when = a.repeatKind == 'while' ? "while ${cond} (checked before each pass)" : "until ${cond} (checked before each pass after the first)"
-return "Repeat ${every ? every + ' ' : ''}${when}; if it cannot be checked, the rule's error handling applies".toString()
+if (rm) return "${a.repeatKind == 'while' ? 'Repeat While' : 'Repeat Until'} ${rBracketed(cond)}${every ? ' ' + every : ''}".toString()
+return "Repeat ${every ? every + ' ' : ''}${a.repeatKind == 'while' ? 'while' : 'until'} ${rUnbracketed(cond)}".toString()
 }
 String rSeconds(Object s) {
 long n = (s as long)
@@ -6178,7 +6205,7 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
-return "${below ? 'less than' : 'at least'} ${rPassed(c.seconds)} since ${rSinceWhat(doc, c)}${rNowBracket(doc, c)}".toString()
+return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
 case 'dateRange':
@@ -6207,8 +6234,7 @@ case 'rulePaused':
 return "the rule ${rName(doc, c.ref)} is ${(c.value == false) != neg ? 'not paused' : 'paused'}${rNowBracket(doc, c)}".toString()
 case 'waitOutcome':
 if (neg) return null
-return (c.value == 'timeout' ? 'the wait before this step gave up'
-: 'the wait before this step ended on what it was waiting for')
+return (c.value == 'timeout' ? 'wait timed out' : 'wait came in time')
 case 'hsmStatus':
 return "HSM's status ${neg ? 'is not' : 'is'} ${rHsmSaid((List) (c.value ?: []))}${rNowBracket(doc, c)}".toString()
 case 'triggeredBy':
@@ -6301,7 +6327,8 @@ boolean several = triggers.findAll { it instanceof Map && ((Map) it).kind == 'bu
 return "Button ${t.number} ${verb}${several ? ' on ' + rName(doc, t.ref) : ''}".toString()
 }
 Map bare = new LinkedHashMap(t); bare.remove('condition')
-return renderTrigger(doc, bare)
+String said = renderTrigger(doc, bare)
+return said.startsWith('it is ') ? said.substring(6) : said
 }
 List renderActions(Map doc, List actions, String indent = '', boolean rm = false, Map once = null) {
 List out = []
@@ -6331,7 +6358,7 @@ String verb = [push: 'push', hold: 'hold', doubleTap: 'double tap', release: 're
 line = "${verb} button ${args ? args[0] : '?'} on ${who}".toString()
 }
 else if (a.command == 'playSound') line = String.format(tmpl, args ? args[0] : '?', who)
-else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(args))
+else if (a.command == 'setColor' || a.command == 'toggleColor') line = String.format(tmpl, who, rColourWords(rawArgs, doc))
 else line = String.format(tmpl, ([who] + (wanted > 1 ? [args ? args[0] : '?'] : [])) as Object[])
 if (a.command in ['setColorTemperature', 'toggleColorTemperature'] && args.size() > 1 && args[1] != null) line += rawArgs[1] instanceof Map ? " at ${args[1]} (as %)" : " at ${args[1]}%"
 if (a.command == 'flash' && args) line += ", every ${args[0]} ms"
@@ -6355,21 +6382,17 @@ case 'wait':
 if (a.waitKind == 'delay') {
 out << "${n}Wait ${rDelay(doc, a)}${rCancelable(a)}${rRestartOnce(a, once)}".toString()
 } else {
+String upTo = a.timeoutSeconds == null ? '' : " up to ${a.timeoutSeconds instanceof Map ? 'a time from ' + rName(doc, ((Map) a.timeoutSeconds).ref) : rSeconds(a.timeoutSeconds)}"
+String orElse = a.timeoutSeconds == null ? '' : [continue: '', failurePath: ', else fail'].get(a.onTimeout ?: 'stopRun', ', else stop')
+String lead = "${n}Wait${upTo}${orElse}${orElse ? ',' : ''}"
+if (a.waitKind == 'forEvents') {
+out << "${lead} for${rWaitEvents(doc, a)}${rRestartOnce(a, once)}".toString()
+break
+}
 String what = a.waitKind == 'until'
 ? "until ${a.staysSeconds != null ? rStays(doc, (Map) a.predicate, a.staysSeconds) : rUnbracketed(renderCondition(doc, (Map) a.predicate))}"
-: a.waitKind == 'forEvents'
-? rWaitEvents(doc, a)
 : "for ${a.attribute && !(a.attribute in RENDER_SELF_VALUES && a.containsKey('value')) ? rWhose(doc, a.ref, a.attribute) : rName(doc, a.ref)}${a.containsKey('value') ? ' to become ' + rValueSaid(a.attribute, a.value) : ' to change'}"
-String timeout = {
-switch (a.onTimeout ?: 'stopRun') {
-case 'continue': return 'then carry on anyway'
-case 'failurePath': return 'then treat it as a failure'
-default: return 'then stop'
-}
-}()
-out << (a.timeoutSeconds == null
-? "${n}Wait ${what}${rRestartOnce(a, once)}".toString()
-: "${n}Wait ${what}, giving up after ${rSeconds(a.timeoutSeconds)}, ${timeout}${rRestartOnce(a, once)}".toString())
+out << "${lead} ${what}${rRestartOnce(a, once)}".toString()
 }
 break
 case 'if':
@@ -6465,13 +6488,15 @@ String fname = a.name ?: '(no file yet)'
 out << (a.op == 'delete' ? "${n}Delete the file ${fname}" : "${n}${a.op == 'append' ? 'Add' : 'Write'} \"${a.text ?: ''}\" ${a.op == 'append' ? 'to the end of' : 'to'} the file ${fname}").toString()
 break
 case 'controlRule':
-String verb = [pause: 'Pause', resume: 'Resume', cancelTimers: 'Cancel the waits and delays of', runActions: 'Run the actions of'].get(a.op) ?: "${a.op}"
+if (a.op == 'cancelTimers') { out << "${n}Cancel delays: ${rRules(doc, a.rules)}".toString(); break }
+String verb = [pause: 'Pause', resume: 'Resume', runActions: 'Run the actions of'].get(a.op) ?: "${a.op}"
 out << "${n}${verb} ${rRules(doc, a.rules)}".toString()
 break
 case 'repeat':
 out << "${n}${renderRepeatHead(doc, a, rm)}${rm ? '' : ':'}".toString()
 out.addAll(renderActions(doc, (a.steps ?: []), indent + '    ', rm, once))
-out << "${indent}   ${rm ? 'END-REP. The' : 'End of the repeat; the'} steps after it run once it ends.${a.everySeconds != null ? rRestartOnce(a, once) : ''}".toString()
+String again = a.everySeconds != null ? rRestartOnce(a, once) : ''
+out << "${indent}   ${rm ? 'END-REP' : 'End of the repeat'}${again ? '.' + again : ''}".toString()
 break
 case 'stopRepeat':
 out << "${n}${rm ? 'STOP REPEATING' : 'Stop repeating'}: every repeat of this rule ends before its next pass".toString()
@@ -6501,7 +6526,7 @@ case 'track':
 out << "${n}${renderGradual(doc, a)}".toString()
 break
 case 'exit':
-out << "${n}${rm ? 'EXIT RULE' : 'Stop here'}: the rest of the steps do not run".toString()
+out << "${n}${rm ? 'Exit Rule' : 'Stop here: the rest of the steps do not run'}".toString()
 break
 case 'comment':
 out << "${n}Note: ${a.text ?: '(no text yet)'}".toString()
@@ -6529,10 +6554,9 @@ if (g != null) { triggers << rDeviceGroupWords(doc, g); i += ((List) g.nodes).si
 else { triggers << renderTrigger(doc, on[i]); i++ }
 }
 List off = all.findAll { it instanceof Map && ((Map) it).disabled == true }.collect { renderTrigger(doc, it) }
-String tj = triggers.size() < 2 ? (triggers ? triggers[0] as String : '') : triggers.size() == 2 ? "${triggers[0]} or ${triggers[1]}".toString() :
-triggers[0..-2].join(', ') + ', or ' + triggers[-1]
-out << (triggers ? "Runs when ${tj}.".toString() :
-(off ? 'Runs when: every trigger is disabled, so nothing starts it.' : 'Runs when: no trigger yet.'))
+if (triggers.size() == 1) out << "Runs when ${triggers[0]}.".toString()
+else if (triggers) { out << 'Runs when:'; triggers.each { out << "  ${it}".toString() } }
+else out << (off ? 'Runs when: every trigger is disabled, so nothing starts it.' : 'Runs when: no trigger yet.')
 if (off) out << "Disabled, so it does not start the rule: ${off.join('; ')}.".toString()
 if (doc.requiredExpression != null) {
 Map prerequisite = doc.requiredExpression
@@ -6705,6 +6729,10 @@ rules : inv.rules,
 ]
 return proposeEvidenceHash(basis, timing)
 }
+boolean proposeClean(Map p) {
+return p?.ready == true && ((Map) (p.coverage ?: [:])).checklistComplete == true &&
+!((List) (p.findings ?: [])).any { it instanceof Map && ((Map) it).code == 'SIMULATION_INCOMPLETE' }
+}
 List proposeActivationBlockers(List findings) {
 return findings.findAll { (it.code as String)?.endsWith('_UNVERIFIED') || it.code == 'REF_AVAILABILITY_UNKNOWN' }
 .collect { [code: it.code, path: it.path, message: it.message] }
@@ -6755,6 +6783,16 @@ session.status = 'done'
 session.nextRequest = null
 session.messages = []
 session.remove('lastProposal')
+Map advisory = session.remove('advisory')
+if ((status == 'failed' || !(extra.proposal instanceof Map)) && advisory?.proposal instanceof Map && extra.noAdvisory != true) {
+session.log << [what: 'advisoryKept', why: message]
+Map first = advisory.proposal
+status = proposeClean(first) ? 'proposed' : 'proposedWithIssues'
+message = "a rule was drafted; the AI's answer to the simulation notes gave no usable rule (${message}), so its first draft is kept".toString()
+extra = [proposal: first]
+}
+extra = new LinkedHashMap(extra)
+extra.remove('noAdvisory')
 Map outcome = [status: status, message: message, attempts: session.attempts, repairs: session.repairs,
 transportRetries: session.transportRetries, usage: session.usage,
 firstAttemptParsed: session.firstAttemptParsed,
@@ -6786,7 +6824,7 @@ return null
 void authorMarkReceived(Map session) {
 session.pendingRequestId = null
 }
-@Field static final Map AUTHOR_PRICES = ['claude-opus-5': [input: 5.0d, output: 25.0d]]
+@Field static final Map AUTHOR_PRICES = ['claude-opus-5': [input: 5.0d, output: 25.0d], 'claude-haiku-5-5': [input: 0.10d, output: 0.50d]]
 double authorCommitted(Map budget) {
 if (budget == null) return 0.0d
 double open = ((Map) (budget.outstanding ?: [:])).values().sum(0.0d) { it as double } as double
@@ -6833,7 +6871,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = '744b8bddd2f2773135f59697e111fc060d9e8e33e1d75606086887f12eb2253f'
+@Field static final String EDITOR_PAGE_SHA256 = '52b366df92a517825ff16507b5bbafe1ffa37e5dcd8671e812c1c7251663c6b1'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = '3f09fe3b08795ca34f5af51b6a42d3c18f1f6341890067f2af14410150929e9a'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -7140,20 +7178,50 @@ return [drafts: new ArrayList((List) (store?.drafts ?: [])), draftSeq: (store?.d
 proposals: store?.proposals, proposalRules: store?.proposalRules, outcome: store?.outcome]
 }
 @Field static final List ED_AI_NOTE_CODES = ['REQUIREMENT_UNSUPPORTED', 'REQUIREMENT_UNRESOLVED', 'REQUIREMENTS_SHAPE',
-'REQUIREMENTS_LIMIT', 'NOT_REQUESTED', 'REF_OUTSIDE_CONTEXT']
-Map edProposalAssessment(Map proposal) {
+'REQUIREMENTS_LIMIT', 'NOT_REQUESTED', 'REF_OUTSIDE_CONTEXT', 'BEHAVIOUR_RETRIGGER',
+'CITATION_UNCHECKED']
+String edNoteText(Object msg) {
+String s = (msg ?: '').toString()
+if (s.length() <= 600) return s
+int cut = s.lastIndexOf(' ', 599)
+return s.substring(0, cut > 400 ? cut : 599) + '\u2026'
+}
+Map edProposalAssessment(Map proposal, String engine = null) {
 if (proposal == null) return null
 List findings = ((List) (proposal.findings instanceof List ? proposal.findings : [])).findAll {
 it instanceof Map && it.severity in ['block', 'warn'] && (it.code == null || it.code in ED_AI_NOTE_CODES)
 }.take(6).collect { Map f ->
-Map kept = [severity: f.severity, message: (f.message ?: '').toString().take(240)]
+Map kept = [severity: f.severity, message: edNoteText(f.message)]
 if (f.code != null) kept.code = f.code.toString()
+if (f.code == 'BEHAVIOUR_RETRIGGER' && f.path) kept.path = f.path.toString().take(80)
 kept
 }
-return [ready: proposal.ready == true, checklistComplete: proposal.coverage?.checklistComplete == true,
+Map note = [ready: proposal.ready == true, checklistComplete: proposal.coverage?.checklistComplete == true,
 findings: findings]
+if (engine != null) note.engine = engine
+return note
 }
-Map editorSave(Object raw, Map store, long now) {
+Map edCurrentAssessment(Object stored, String engine, boolean checkClean = false) {
+if (!(stored instanceof Map)) return null
+Map note = stored
+if (engine != null && note.engine == engine) return note
+boolean changed = false
+List findings = ((List) (note.findings instanceof List ? note.findings : [])).collect { Object fo ->
+if (!(fo instanceof Map)) return fo
+Map f = fo
+def m = f.severity == 'block' && f.code == 'REQUIREMENT_UNRESOLVED' ? ((f.message ?: '') as String) =~ /^not settled: (.*?) \(marked satisfied but (.*?)\)?$/ : null
+if (m == null || !m.matches()) return f
+changed = true
+return [severity: 'warn', code: 'CITATION_UNCHECKED',
+message: edNoteText("the AI says the rule does \"${m.group(1)}\", but it ${m.group(2)}".toString())]
+}
+if (!changed) return note
+Map out = new LinkedHashMap(note)
+out.findings = findings
+out.ready = note.ready == true || (checkClean && findings.size() < 6 && !findings.any { it instanceof Map && ((Map) it).severity == 'block' })
+return out
+}
+Map editorSave(Object raw, Map store, long now, String engine = null) {
 Map read = editorReadBody(raw)
 if (read.error) return read.error
 Map req = read.value
@@ -7169,7 +7237,7 @@ Map originSummary = origin == null ? null : ((List) (store?.proposals ?: [])).fi
 Map liveProposal = origin == null ? null : ((Map) (store?.outcome ?: [:])).proposal
 Map assessment = prior?.assessment instanceof Map ? prior.assessment :
 origin?.assessment instanceof Map ? origin.assessment :
-liveProposal?.evidenceId == req.proposalId ? edProposalAssessment(liveProposal) :
+liveProposal?.evidenceId == req.proposalId ? edProposalAssessment(liveProposal, engine) :
 originSummary?.ready == false ? [ready: false, checklistComplete: null, findings: []] : null
 String sourceRequest = prior?.request instanceof String ? (String) prior.request :
 origin?.request instanceof String ? (String) origin.request :
@@ -7292,7 +7360,13 @@ return [status: res.status, body: out]
 boolean edCostOk(Object v) {
 return v instanceof Number && (v as double) >= 0d && (v as double) <= 1000d
 }
-Map editorRule(Object idIn, Map store) {
+Object edStoredNote(Object id, Map store) {
+Map d = ((List) (store?.drafts ?: [])).find { it instanceof Map && ((Map) it).id == id }
+if (d != null) return d.assessment
+Map k = ((List) (store?.proposalRules ?: [])).find { it instanceof Map && ((Map) it).evidenceId == id }
+return k?.assessment
+}
+Map editorRule(Object idIn, Map store, String engine = null) {
 if (!(idIn instanceof String) || ((String) idIn).isEmpty() || ((String) idIn).length() > EDITOR_MAX_ID_CHARS) {
 return edError(400, 'INVALID_ID', 'Say which rule to open.')
 }
@@ -7300,15 +7374,15 @@ String id = (String) idIn
 Map d = ((List) (store?.drafts ?: [])).find { it.id == id }
 if (d != null) {
 return [status: 200, body: [ok: true, kind: 'draft', id: d.id, name: d.name, savedAt: d.savedAt, ruleHash: d.ruleHash, rule: d.rule,
-assessment: d.assessment, request: d.request, aiCost: d.aiCost]]
+assessment: edCurrentAssessment(d.assessment, engine), request: d.request, aiCost: d.aiCost]]
 }
 Map k = ((List) (store?.proposalRules ?: [])).find { it.evidenceId == id }
 if (k != null) {
 Map summary = ((List) (store?.proposals ?: [])).find { it.evidenceId == id }
 String message = 'This is a copy of a proposal. Saving it makes a new draft; the proposal is unchanged.'
 if (summary?.ready == false) message += ' The AI marked this proposal with unresolved requirements. A Valid check confirms the rule document, not that it does everything you asked. Compare it with your request before running it.'
-Map assessment = k.assessment instanceof Map ? k.assessment :
-((Map) (store?.outcome ?: [:])).proposal?.evidenceId == id ? edProposalAssessment((Map) ((Map) store.outcome).proposal) :
+Map assessment = k.assessment instanceof Map ? edCurrentAssessment(k.assessment, engine) :
+((Map) (store?.outcome ?: [:])).proposal?.evidenceId == id ? edProposalAssessment((Map) ((Map) store.outcome).proposal, engine) :
 summary?.ready == false ? [ready: false, checklistComplete: null, findings: []] : null
 return [status: 200, body: [ok: true, kind: 'proposal', id: k.evidenceId, name: k.name, at: k.at, source: k.source,
 ruleHash: k.ruleHash, rule: k.rule, assessment: assessment, message: message]]
@@ -7318,7 +7392,7 @@ return edError(404, 'RULE_NOT_KEPT', 'Only the summary of this proposal was kept
 }
 return edError(404, 'NOT_FOUND', 'There is no draft or kept proposal with that id.')
 }
-List editorKeepProposalRule(List kept, Map proposal, Object rule, long now) {
+List editorKeepProposalRule(List kept, Map proposal, Object rule, long now, String engine = null) {
 List out = new ArrayList((List) (kept ?: []))
 if (proposal?.evidenceId == null || !(rule instanceof Map)) return out
 String hash = null
@@ -7326,7 +7400,7 @@ try { hash = jsonHash(rule, SCHEMA_DEFAULTS) } catch (Exception e) { hash = null
 if (hash == null || hash != proposal.ruleHash) return out
 if (edBytes(rule) > EDITOR_MAX_KEPT_RULE_BYTES) return out
 out.removeAll { it.evidenceId == proposal.evidenceId }
-Map assessment = edProposalAssessment(proposal)
+Map assessment = edProposalAssessment(proposal, engine)
 out.add(0, [evidenceId: proposal.evidenceId, ruleHash: hash, at: now, source: proposal.inputs?.source, request: proposal.request,
 name: ((Map) rule).name instanceof String ? ((Map) rule).name : 'Unnamed proposal', rule: rule, assessment: assessment])
 return out.take(EDITOR_MAX_KEPT_RULES)
@@ -7341,12 +7415,12 @@ it instanceof Map && it.type == 'tool_use' && it.name == AUTHOR_TOOL_NAME && it.
 }
 if (call == null) continue
 Object rule = ((Map) call.input).rule
-if (!(rule instanceof Map)) return null
+if (!(rule instanceof Map)) continue
 Map strict = jsonParse(JsonOutput.toJson(rule))
-if (!strict.ok || !(strict.value instanceof Map)) return null
+if (!strict.ok || !(strict.value instanceof Map)) continue
 String hash = null
 try { hash = jsonHash(strict.value, SCHEMA_DEFAULTS) } catch (Exception e) { hash = null }
-return hash == ruleHash ? strict.value : null
+if (hash == ruleHash) return strict.value
 }
 return null
 }
@@ -7412,20 +7486,26 @@ return [status: 200, body: editorState(inv, store, extra)]
 case 'check':
 return edChecked(opts, [op: 'check', body: req?.body, inv: inv])
 case 'rule':
-Map found = editorRule(((Map) (req?.params ?: [:])).id, store)
+Map found = editorRule(((Map) (req?.params ?: [:])).id, store, opts?.engineVersion as String)
 if (found.status == 404 && extra?.held instanceof Map) found = editorHeldView(((Map) (req?.params ?: [:])).id, extra.held)
 Map opened = editorFreshNames(found, inv)
 Object openedRule = ((Map) (opened.body ?: [:])).rule
 if (opts?.withCheck == true && opened.status == 200 && openedRule instanceof Map) {
-Map c = edChecked(opts, [op: 'check', body: [rule: openedRule], inv: inv])
+Map c = edChecked(opts, [op: 'check', body: JsonOutput.toJson([rule: openedRule]), inv: inv])
 if (c.status == 200) {
-return [status: 200, body: new LinkedHashMap((Map) opened.body) + [check: c.body],
+Map withCheck = new LinkedHashMap((Map) opened.body)
+boolean clean = ((Map) c.body).status != 'blocked' && ((List) (((Map) c.body).activationBlockers ?: [])).isEmpty()
+if (clean && withCheck.assessment instanceof Map) {
+Object stored = edStoredNote(withCheck.id, store)
+if (stored instanceof Map) withCheck.assessment = edCurrentAssessment(stored, opts?.engineVersion as String, true)
+}
+return [status: 200, body: withCheck + [check: c.body],
 rule: c.rule, receiptable: c.receiptable]
 }
 }
 return opened
 case 'save':
-return editorSave(req?.body, store, (opts?.now ?: 0L) as long)
+return editorSave(req?.body, store, (opts?.now ?: 0L) as long, opts?.engineVersion as String)
 case 'delete':
 return editorDelete(req?.body, store)
 case 'runtime':
@@ -7575,7 +7655,7 @@ return [status: 202, body: body, payload: out.payload]
 }
 @Field static final String RT_ENGINE = 'HAI-1'
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '3e1ae15252395c2f'
+@Field static final String RT_CHILD_BUILD = '0c39d80df75edd99'
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
 @Field static final long RT_CLAIM_MS = 600000L
@@ -7732,8 +7812,8 @@ rtWalkActions((List) (doc.actions ?: [])) { Map a -> if (a.type == 'runRule' && 
 rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> if (a.type == 'runRule' && a.wait == true) waitsFor = true }
 if (waitsFor) out << [RT_LOCATION, RT_RETURN_EVENT]
 if (waits) {
-rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
-rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out) }
+rtWalkActions((List) (doc.actions ?: [])) { Map a -> rtWaitSlots(a, idOf, out, doc) }
+rtWalkActions((List) (doc.onFailure ?: [])) { Map a -> rtWaitSlots(a, idOf, out, doc) }
 }
 return new ArrayList(out).sort { x, y -> ((List) x).join('|') <=> ((List) y).join('|') }
 }
@@ -7759,6 +7839,9 @@ if (vid != null && vid.startsWith(HUB_VARIABLE_PREFIX)) out << [vid, CORE_VARIAB
 }
 ((List) (doc.triggers ?: [])).each { Object t ->
 if (t instanceof Map && ((Map) t).kind == 'duration') rtLeafSlots((Map) ((Map) t).predicate, idOf, out)
+if (t instanceof Map && ((Map) t).kind == 'duration' && ((Map) t).condition instanceof Map && coreConditionHeard(doc, ((Map) t).condition)) {
+rtLeafSlots((Map) ((Map) t).condition, idOf, out)
+}
 }
 if (((List) (doc.triggers ?: [])).any { it instanceof Map && ((Map) it).kind == 'mode' }) out << [RT_LOCATION, 'mode']
 ((List) (doc.triggers ?: [])).each { Object t ->
@@ -7790,7 +7873,7 @@ m.values().each { if (it instanceof Map) hubVars(it) }
 }
 node.values().each { if (it instanceof Map) hubVars(it) }
 }
-void rtWaitSlots(Map a, Closure idOf, Set out) {
+void rtWaitSlots(Map a, Closure idOf, Set out, Map rtSlotDoc = [:]) {
 if (a.type != 'wait') return
 if (a.waitKind == 'forEvent') {
 String dev = idOf(a.ref)
@@ -7807,6 +7890,7 @@ if (ev.kind == 'button' && dev != null) (ev.action ? [ev.action] : RT_BUTTON_EVE
 if (ev.kind == 'hubVariable' && dev != null && dev.startsWith(HUB_VARIABLE_PREFIX)) out << [dev, CORE_VARIABLE_ATTRIBUTE]
 if (ev.kind == 'mode') out << [RT_LOCATION, 'mode']
 if (ev.kind == 'duration') rtLeafSlots((Map) ev.predicate, idOf, out)
+if (ev.kind == 'duration' && ev.condition instanceof Map && coreConditionHeard(rtSlotDoc, ev.condition)) rtLeafSlots((Map) ev.condition, idOf, out)
 }
 }
 }
@@ -8667,7 +8751,7 @@ if (hasActive && activeDoc == null) activeDoc = rtChildDoc(pp, ruleId, entry.epo
 diff = diffRules(activeDoc, doc)
 }
 } catch (Exception e) {
-problem = "the rule could not be read back or simulated: ${e.message}".toString()
+problem = "the rule could not be read back or simulated: ${e.toString().take(200)}".toString()
 simulation = []
 }
 List refusals = []
@@ -9631,7 +9715,7 @@ boolean rtDocUsesRmRules(Map doc) {
 return ((Map) (doc?.refs ?: [:])).values().any { ((Map) it).kind == 'rmRule' }
 }
 @Field static final long RT_SUBMIT_MAX_AGE_MS = 120000L
-@Field static final String RT_EDITOR_LINK = '/apps/api/[0-9]{1,9}/editor[?]access_token=[A-Za-z0-9-]{8,64}(&aud=[a-f0-9]{32}&v=[a-f0-9]{12})?'
+@Field static final String RT_EDITOR_LINK = '/apps/api/[0-9]{1,9}/editor[?]access_token=[A-Za-z0-9-]{8,64}(&aud=[a-f0-9]{32}&v=[a-f0-9]{12}(&f=[a-f0-9]{12})?)?'
 @Field static final int RT_SUBMIT_SEEN = 16
 String rtChildLabel(Object name, Object ruleId, Object ruleState, boolean paused) {
 String n = ((name ?: ruleId ?: 'rule') as String).replaceAll(/[<>\r\n\t]+/, ' ').replaceAll(/\s+/, ' ').trim()
@@ -10467,12 +10551,16 @@ out.put(id as String, (i < names.size() ? names[i] as String : null) ?: (id as S
 ((List) (detailRule.conditions ?: [])).each(take)
 ((List) (detailRule.actions ?: [])).each { Object o ->
 Map ops = (((Map) o).operands ?: [:])
+List holders = [ops] + ((ops.events instanceof List) ? ((List) ops.events).findAll { it instanceof Map } : [])
+holders.each { Object hold ->
+Map hm = hold
 ['devices', 'notify', 'speak'].each { String key ->
-if (!(ops[key] instanceof List)) return
-((List) ops[key]).each { Object d ->
+if (!(hm[key] instanceof List)) return
+((List) hm[key]).each { Object d ->
 if (!(d instanceof Map)) return
 String id = ((Map) d).id as String
 if (id != null) out.put(id, (((Map) d).name as String) ?: id)
+}
 }
 }
 }
@@ -10506,4 +10594,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = 'ea3caa5abcf009f6'
+@Field static final String CHECKER_BUILD = '0748aa19eea17d84'
