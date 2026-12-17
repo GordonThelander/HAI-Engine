@@ -8383,7 +8383,9 @@ return gaps
 List proposeScenarios(Map doc, Map inv, long now, String zone, Map sun = [:]) {
 List out = []
 long wallStart = new Date().getTime()
+Object only = inv?.whatIfTrigger
 ((List) (doc.triggers ?: [])).eachWithIndex { Object to, int ti ->
+if (only instanceof Number && ti != (only as Number).intValue()) return
 Map held = [:]
 try {
 Map s = pScenario(doc, inv, now, zone, sun, to, ti, wallStart, held)
@@ -8556,6 +8558,9 @@ List carried = sim.runs.values().collectMany { simRunCarriedOn((Map) it) }.colle
 if (carried) s.carriedOn = carried
 if (gateNote) s.gateNote = gateNote
 if (!admitted && !gateNote) s.why = heldWhy ?: pNotStartedWhy(sim, doc, t) ?: 'the trigger did not start a run under these inputs'
+if (t.condition instanceof Map) { Map bare = new LinkedHashMap(t); bare.remove('condition'); s.when = renderTrigger(doc, bare) }
+Map stop = gateNote ? pOnlyIfStop(doc, gateValues) : (!admitted && !heldWhy ? pNotStarted(sim, doc, t) : null)
+if (stop != null) s.stoppedBy = stop
 if (runaway) s.why = runaway
 return s
 }
@@ -8573,6 +8578,30 @@ if (req != LOGIC_TRUE) return said('Prerequisite', req, doc.requiredExpression)
 }
 if (t.condition instanceof Map && !coreDurationCondition(sim, doc, t)) return said("The trigger's own condition", LOGIC_FALSE, t.condition)
 return 'the held condition did not start its count'
+}
+Map pNotStarted(Map sim, Map doc, Map t) {
+Map na = ((List) sim.trace).reverse().find { Object o -> o instanceof Map && ((Map) o).what == 'notAdmitted' }
+if (na == null || !(na.why in ['requiredExpression', 'triggerCondition'])) return null
+boolean req = na.why == 'requiredExpression'
+Map expr = (req ? doc.requiredExpression : t.condition)
+String words = null
+Map node = expr
+if (expr?.type == 'all' && na.leaf instanceof Map && na.leaf.path instanceof String) {
+Object n = expr
+for (String part : ((String) na.leaf.path).replaceFirst(/^conditions\.?/, '').tokenize('.')) {
+n = n instanceof List && part.isInteger() ? ((List) n)[part as int] : n instanceof Map ? ((Map) n).get(part) : null
+}
+if (n instanceof Map && !(((Map) n).type in ['all', 'any', 'xor', 'not', 'count'])) node = n
+}
+try { words = node == null ? null : rUnbracketed(renderCondition(doc, node)) } catch (Exception e) { words = null }
+if (!words) return null
+return [part: req ? 'Prerequisite' : '', words: words, state: na.value == LOGIC_UNKNOWN ? '?' : 'F']
+}
+Map pOnlyIfStop(Map doc, List gateValues) {
+String words = null
+try { words = doc.conditions instanceof Map ? rUnbracketed(renderCondition(doc, doc.conditions)) : null } catch (Exception e) { words = null }
+if (!words) return null
+return [part: 'Only if', words: words, state: gateValues.contains('unknown') ? '?' : 'F']
 }
 String pNotStartedWhy(Map sim, Map doc, Map t) {
 Map na = ((List) sim.trace).reverse().find { Object o -> o instanceof Map && ((Map) o).what == 'notAdmitted' }
@@ -10241,6 +10270,11 @@ used << "check:${path}".toString()
 taken++
 }
 }
+Integer onlyTrigger = null
+if (w.trigger instanceof Number) {
+int ti = (w.trigger as Number).intValue()
+if (ti >= 0 && ti < ((List) (rule.triggers ?: [])).size()) { onlyTrigger = ti; used << 'trigger' }
+}
 if (used.isEmpty()) return null
 Map inv2 = new LinkedHashMap(inv)
 Map devs2 = new LinkedHashMap(invDevices)
@@ -10268,6 +10302,7 @@ inv2.devices = devs2
 if (mode != null) inv2.currentMode = mode
 if (varValues) inv2.whatIfVariables = varValues
 if (checks) inv2.whatIfChecks = checks
+if (onlyTrigger != null) inv2.whatIfTrigger = onlyTrigger
 Map opts2 = new LinkedHashMap((Map) (opts ?: [:]))
 opts2.now = when
 return [inv: inv2, opts: opts2, used: used, at: at]
@@ -10292,7 +10327,8 @@ sc.gateNote = ((String) sc.gateNote).replace(' right now', '').replace(' at this
 sc
 }
 coverage = p.coverage
-note = 'Synthetic scenarios, one per trigger, with your values in place of now. Nothing was sent to any device.'
+note = inv.whatIfTrigger != null ? 'With your values in place of now. Nothing was sent to any device.'
+: 'Synthetic scenarios, one per trigger, with your values in place of now. Nothing was sent to any device.'
 } catch (Exception e) {
 note = 'Not simulated: the hub could not run these values.'
 }
@@ -10446,7 +10482,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = 'e83a5e33d76c8c5f'
+@Field static final String CHECKER_BUILD = '90df36de853792b2'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
