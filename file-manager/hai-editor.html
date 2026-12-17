@@ -690,6 +690,7 @@ option.no-reading { color: var(--muted); }
 .whatif[open] { padding-bottom: 10px; }
 .wi-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px 8px; align-items: center; }
 .wi-fields > label { font-size: 13px; overflow-wrap: anywhere; }
+.wi-fields > select { width: 100%; min-width: 0; }
 .wi-time { display: flex; gap: 6px; min-width: 0; }
 .wi-time > input { flex: 1 1 0; min-width: 0; padding-left: 6px; padding-right: 4px; }
 .whatif input[type="date"] { width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background-color: var(--surface); padding: 6px 9px; }
@@ -18062,7 +18063,18 @@ function readyLight(l) {
       }, c.validation && c.validation.activatable ? 'No scenarios.' : 'Fix the problems above to see what the rule would do.'));
       return;
     }
+    var groups = [];
     sims.forEach((function(s) {
+      var key = JSON.stringify([ s.outcome, s.commands || [], s.effects || [], s.stoppedBy || null, s.stoppedBy ? null : s.gateNote || s.why || null, s.assumptions || [], s.gaps || [], s.outcome === 'skipped' ? s.why : null ]);
+      var g = groups.length && groups[groups.length - 1].key === key ? groups[groups.length - 1] : null;
+      if (g) g.whens.push(s.when || s.description); else groups.push({
+        key: key,
+        s: s,
+        whens: [ s.when || s.description ]
+      });
+    }));
+    groups.forEach((function(g) {
+      var s = g.s;
       var o = OUTCOME[s.outcome] || [ 'plain', s.outcome ];
       var el = h('div', {
         class: 'scen'
@@ -18070,7 +18082,7 @@ function readyLight(l) {
         class: 'scen-head'
       }, h('span', {
         class: 'scen-title'
-      }, 'When ' + s.description), h('span', {
+      }, 'When ' + g.whens.join(', or ')), h('span', {
         class: 'chip ' + o[0]
       }, o[1])));
       if (s.outcome === 'skipped') {
@@ -18098,6 +18110,7 @@ function readyLight(l) {
         did.sort((function(a, b) {
           return a.at - b.at;
         }));
+        var stop = s.stoppedBy;
         if (did.length) {
           el.appendChild(h('ul', {
             class: 'scen-cmds',
@@ -18105,13 +18118,18 @@ function readyLight(l) {
           }, did.map((function(d) {
             return d.li;
           }))));
+        } else if (stop) {
+          el.appendChild(h('p', {
+            class: 'small',
+            style: 'margin:6px 0 0'
+          }, 'Does nothing: ' + (stop.part ? stop.part + ' ' : '') + stop.words + ' (' + stop.state + ')'));
         } else {
           el.appendChild(h('p', {
             class: 'muted small',
             style: 'margin:6px 0 0'
           }, 'It would do nothing.'));
         }
-        var note = s.gateNote || s.why;
+        var note = stop ? null : s.gateNote || s.why;
         if (note) el.appendChild(h('p', {
           class: 'note',
           style: 'margin-top:6px'
@@ -18220,12 +18238,35 @@ function readyLight(l) {
     }));
     return out;
   }
+  function wiTriggerField() {
+    var n = (doc.triggers || []).length;
+    if (n < 2) return null;
+    var sims = check && check.simulation || [];
+    var words = [];
+    for (var i = 0; i < n; i++) {
+      var s = sims.find((function(x) {
+        return x && x.trigger === i;
+      }));
+      var w = s ? s.when || s.description : 'Trigger ' + (i + 1);
+      words.push(words.indexOf(w) < 0 ? w : w + ' (' + (i + 1) + ')');
+    }
+    return {
+      kind: 'trigger',
+      key: 'trigger',
+      label: 'Triggered by',
+      choices: words,
+      now: words[0]
+    };
+  }
   function wiFields() {
-    return wiChecks();
+    var t = wiTriggerField();
+    return (t ? [ t ] : []).concat(wiChecks());
   }
   function wiVal(f) {
     if (f.kind === 'time') return wi.vals.at || wi.base.at;
-    return Object.prototype.hasOwnProperty.call(wi.vals, f.key) ? wi.vals[f.key] : f.now;
+    var v = Object.prototype.hasOwnProperty.call(wi.vals, f.key) ? wi.vals[f.key] : f.now;
+    if (f.kind === 'trigger' && f.choices.indexOf(v) < 0) return f.now;
+    return v;
   }
   function wiControl(f, id) {
     var set = function(v) {
@@ -18277,7 +18318,7 @@ function readyLight(l) {
         return h('option', {
           value: c,
           selected: c === v
-        }, c === '' ? f.kind === 'check' ? 'Not known' : 'Not set' : f.kind === 'mode' || f.kind === 'check' ? c : decamel(c));
+        }, c === '' ? f.kind === 'check' ? 'Not known' : 'Not set' : f.kind === 'mode' || f.kind === 'check' || f.kind === 'trigger' ? c : decamel(c));
       })));
     }
     return h('input', {
@@ -18341,7 +18382,7 @@ function readyLight(l) {
       if (v === f.now || v === '') return;
       out[f.kind === 'mode' ? 'unshift' : 'push']({
         f: f,
-        words: f.kind === 'mode' ? v : f.kind === 'check' ? f.label + ': ' + v : f.label + ' ' + (f.choices && f.choices.length ? decamel(v).toLowerCase() : v + (f.unit || '')),
+        words: f.kind === 'mode' ? v : f.kind === 'trigger' ? v : f.kind === 'check' ? f.label + ': ' + v : f.label + ' ' + (f.choices && f.choices.length ? decamel(v).toLowerCase() : v + (f.unit || '')),
         value: v
       });
     }));
@@ -18369,6 +18410,11 @@ function readyLight(l) {
       if (v === '' || v === null || v === undefined) return;
       if (f.kind === 'mode') {
         w.mode = v;
+        return;
+      }
+      if (f.kind === 'trigger') {
+        var ti = f.choices.indexOf(v);
+        if (ti >= 0) w.trigger = ti;
         return;
       }
       if (f.kind === 'check') {
@@ -18426,7 +18472,7 @@ function readyLight(l) {
       }
       var used = res.whatIf.used || [];
       var said = changed.filter((function(c) {
-        return used.indexOf(c.f.key) >= 0;
+        return c.f.kind !== 'trigger' && used.indexOf(c.f.key) >= 0;
       })).map((function(c) {
         return c.words;
       })).join(', ');

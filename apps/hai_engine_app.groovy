@@ -6951,7 +6951,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = '4ea78acbce6fe0a1192daa91edfbebf106493b6c0c4925b1050a545fb9c7fe14'
+@Field static final String EDITOR_PAGE_SHA256 = '36f8e702e34bb0d3eeffb6ae61177bfff654ba30dd4457195451b3c54156fbfa'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = '3f09fe3b08795ca34f5af51b6a42d3c18f1f6341890067f2af14410150929e9a'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -10685,4 +10685,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = 'e83a5e33d76c8c5f'
+@Field static final String CHECKER_BUILD = '90df36de853792b2'
