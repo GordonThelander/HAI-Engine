@@ -403,6 +403,9 @@ textarea.title-input { width: 100%; min-height: 38px; font-family: inherit; line
   font-size: 22px; font-weight: 700; line-height: 1; cursor: pointer; box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
 }
 
+.fold-tab.fold-shut { height: auto; min-height: 56px; padding: 8px 0; gap: 6px; align-content: start; }
+.fold-tab .fold-word { writing-mode: vertical-rl; font-size: 11px; font-weight: 600; letter-spacing: .02em; line-height: 1; }
+.fold-tab .fold-word[hidden] { display: none; }
 .fold-tab:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-text); }
 .where { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; padding: 8px 12px;
   border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; background: var(--surface); font-size: 13px; }
@@ -682,6 +685,17 @@ option.no-reading { color: var(--muted); }
 .scen-cmds li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; font-size: 13.5px; }
 .scen-cmds .at { font-family: var(--mono); font-size: 12px; color: var(--faint); padding-top: 2px; text-align: right; }
 .scen details { margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+.whatif { margin: 8px 14px 0; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 10px; }
+.whatif > summary { cursor: pointer; padding: 7px 0; font-size: 13.5px; font-weight: 600; }
+.whatif[open] { padding-bottom: 10px; }
+.wi-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px 8px; align-items: center; }
+.wi-fields > label { font-size: 13px; overflow-wrap: anywhere; }
+.wi-time { display: flex; gap: 6px; min-width: 0; }
+.wi-time > input { flex: 1 1 0; min-width: 0; padding-left: 6px; padding-right: 4px; }
+.whatif input[type="date"] { width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background-color: var(--surface); padding: 6px 9px; }
+.wi-btns { display: flex; gap: 6px; margin-top: 10px; }
+.wi-head { margin: 0 0 8px; font-size: 13.5px; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .wi-time { flex-wrap: wrap; } .wi-time > input { flex-basis: 120px; } }
 .scen details ul { margin: 4px 0 0; padding-left: 18px; }
 
 .linkish { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font-size: inherit; text-decoration: underline; text-underline-offset: 2px; }
@@ -1441,7 +1455,7 @@ body.form-open { overflow: hidden; }
         </div>
       </section>
     </main>
-    <button id="tab-right" class="fold-tab" type="button" aria-controls="col-right" aria-expanded="true" aria-label="Hide read-back" title="Hide read-back"><span aria-hidden="true">&rsaquo;</span></button>
+    <button id="tab-right" class="fold-tab" type="button" aria-controls="col-right" aria-expanded="true" aria-label="Hide Check and Simulate" title="Hide Check and Simulate"><span aria-hidden="true">&rsaquo;</span><span class="fold-word" aria-hidden="true" hidden>Check &amp; Simulate</span></button>
     <aside class="col-right" id="col-right" aria-label="Read-back and what the hub says">
       <section class="panel panel-readback">
         <h2><button type="button" class="rb-toggle" id="btn-rb-toggle" aria-expanded="false" aria-controls="rb-body" title="The hub's own reading of the rule">Read-back <span aria-hidden="true">&#9656;</span></button></h2>
@@ -1468,6 +1482,11 @@ body.form-open { overflow: hidden; }
       <section class="panel">
         <h2>Simulation</h2>
         <p class="sub" id="sim-note">Synthetic scenarios. Nothing is sent to any device.</p>
+        <details class="whatif" id="whatif" hidden>
+          <summary>What if&hellip;</summary>
+          <div class="wi-fields" id="wi-fields"></div>
+          <div class="wi-btns"><button type="button" class="btn small primary" id="wi-run">Run</button><button type="button" class="btn small" id="wi-reset">Reset</button></div>
+        </details>
         <div class="panel-body" id="simulation"><span class="faint">Waiting for the first check.</span></div>
       </section>
     </aside>
@@ -10594,6 +10613,40 @@ function readyLight(l) {
     if (typeof c.max === 'number' && c.max > n) c.max = n;
     if (typeof c.max === 'number' && c.max < c.min) c.max = c.min;
   }
+  var SINCE_VERBS = {
+    contact: {
+      open: 'opened',
+      closed: 'closed'
+    },
+    door: {
+      open: 'opened',
+      closed: 'closed'
+    },
+    valve: {
+      open: 'opened',
+      closed: 'closed'
+    },
+    windowShade: {
+      open: 'opened',
+      closed: 'closed'
+    },
+    switch: {
+      on: 'turned on',
+      off: 'turned off'
+    },
+    lock: {
+      locked: 'locked',
+      unlocked: 'unlocked'
+    },
+    presence: {
+      present: 'arrived',
+      'not present': 'left'
+    },
+    motion: {
+      active: 'detected motion',
+      inactive: 'stopped detecting motion'
+    }
+  };
   function condWords(c, nested) {
     var out = [];
     if (!isObj(c)) return [ ph('choose a condition') ];
@@ -11620,6 +11673,12 @@ function readyLight(l) {
       {
         use('ref', 'attribute', 'value', 'op', 'seconds');
         var below = node.op === 'below' !== neg;
+        var did = node.value !== undefined && SINCE_VERBS[node.attribute] ? SINCE_VERBS[node.attribute][String(node.value)] : null;
+        if (did) {
+          t(devicesWords(node), ' ', vb(did), ' ', vb(below ? 'less than' : 'more than'), ' ', val('seconds', 'how long'), ' ago');
+          negDone = neg;
+          break;
+        }
         var since = node.attribute === undefined ? [ devicesWords(node), ' last reported anything' ] : node.value === undefined ? [ devicesWords(node), "'s ", vb(attrWord(node.attribute)), ' was last reported' ] : SELF_VALUES[node.attribute] ? [ devicesWords(node), ' was last reported ', vb(valueWord(node, node.value) || String(node.value)) ] : [ devicesWords(node), "'s ", vb(attrWord(node.attribute)), ' was last reported as ', vb(String(node.value)) ];
         t(since, ' ', vb(below ? 'less than' : 'at least'), ' ', val('seconds', 'how long'), ' ago');
         negDone = neg;
@@ -16963,6 +17022,10 @@ function readyLight(l) {
       if (checkWanted) {
         checkWanted = false;
         runCheck();
+      } else if (wi.wanted) {
+        wi.wanted = false;
+        wi.busy = false;
+        runWhatIf();
       }
     };
     api('check', {
@@ -17033,6 +17096,11 @@ function readyLight(l) {
   }
   function resetCheckPanels() {
     var waiting = 'Checking this rule...';
+    wi.seq++;
+    wi.wanted = false;
+    wi.vals = {};
+    wi.result = null;
+    $('whatif').hidden = true;
     $('activation-panel').hidden = true;
     var rb = $('readback');
     if (rb) {
@@ -17074,6 +17142,7 @@ function readyLight(l) {
     chip.textContent = 'Building rule';
     chip.title = 'The rule is still being written. No check has passed yet.';
     $('activation-panel').hidden = true;
+    $('whatif').hidden = true;
     $('rtab-check').textContent = 'Check';
     [ [ 'readback', 'Choose the first details of your rule for a read-back.' ], [ 'findings', 'No findings yet. Start configuring a trigger or action to check it.' ], [ 'approvals', 'Checks appear as you build the rule.' ], [ 'simulation', 'Add a trigger and action to simulate the rule.' ] ].forEach((function(item) {
       var el = $(item[0]);
@@ -17927,16 +17996,70 @@ function readyLight(l) {
     incomplete: [ 'attention', 'Incomplete' ],
     skipped: [ 'plain', 'Not simulated' ]
   };
+  function effectWords(e) {
+    var varName = function(id) {
+      var bare = String(id || '').replace(/@.*$/, '');
+      if (bare === 'rv:privateBoolean') return 'Private Boolean';
+      var r = isObj(doc.refs) ? Object.keys(doc.refs).map((function(k) {
+        return doc.refs[k];
+      })).find((function(x) {
+        return isObj(x) && x.id === bare;
+      })) : null;
+      return r && r.name ? r.name : bare.replace(/^(rv|hv):/, '');
+    };
+    switch (e.what) {
+     case 'modeSet':
+      return h('span', {}, h('strong', {}, 'Mode'), ' set to ' + e.mode);
+
+     case 'variableWritten':
+      return h('span', {}, h('strong', {}, varName(e.variable)), ' set to ' + e.value);
+
+     case 'ruleBooleanSet':
+      return h('span', {}, h('strong', {}, 'Private Boolean'), (e.rule && e.rule !== doc.id ? ' of another rule' : '') + ' set to ' + e.value);
+
+     case 'ruleControlled':
+      return h('span', {}, h('strong', {}, 'Rule'), ' ' + e.op);
+
+     case 'rmRuleAction':
+      return h('span', {}, h('strong', {}, 'Rule Machine rule'), ' ' + e.action);
+
+     case 'hubPowerSent':
+      return h('span', {}, h('strong', {}, 'Hub'), ' ' + e.op);
+
+     case 'invoked':
+      return h('span', {}, h('strong', {}, 'Run another rule'));
+
+     case 'captured':
+      return h('span', {}, h('strong', {}, 'Capture'), ' devices');
+
+     case 'restored':
+      return h('span', {}, h('strong', {}, 'Restore'), ' devices');
+
+     case 'netSent':
+      return h('span', {}, h('strong', {}, 'Internet request'), ' sent');
+
+     case 'fileWritten':
+      return h('span', {}, h('strong', {}, 'File'), ' ' + (e.file || '') + ' written');
+    }
+    return h('span', {}, e.what);
+  }
   function renderSimulation() {
     var box = $('simulation');
     box.textContent = '';
-    $('sim-note').textContent = check.simulationNote || '';
-    var sims = check.simulation || [];
+    renderWhatIf();
+    var res = wi.result && wi.result.ruleJson === JSON.stringify(doc) ? wi.result.res : null;
+    if (!res) wi.result = null;
+    var c = res || check;
+    $('sim-note').textContent = c.simulationNote || '';
+    if (res) box.appendChild(h('p', {
+      class: 'wi-head'
+    }, h('strong', {}, 'What if: '), wi.result.said));
+    var sims = c.simulation || [];
     if (!sims.length) {
       box.appendChild(h('p', {
         class: 'muted small',
         style: 'margin:0'
-      }, check.validation.activatable ? 'No scenarios.' : 'Fix the problems above to see what the rule would do.'));
+      }, c.validation && c.validation.activatable ? 'No scenarios.' : 'Fix the problems above to see what the rule would do.'));
       return;
     }
     sims.forEach((function(s) {
@@ -17956,21 +18079,37 @@ function readyLight(l) {
           style: 'margin:6px 0 0'
         }, s.why));
       } else {
-        if (s.commands && s.commands.length) {
+        var did = (s.commands || []).map((function(c) {
+          var cs = cmdSpec(c.command);
+          return {
+            at: c.at,
+            li: h('li', {}, h('span', {
+              class: 'at'
+            }, atText(c.at)), fillText(' ' + devName(c.device) + (c.args && c.args.length ? ' (' + c.args.join(', ') + ')' : ''), h('span', {}, h('strong', {}, COMMAND_WORDS[c.command] || (cs ? cs.label : c.command)))))
+          };
+        })).concat((s.effects || []).map((function(e) {
+          return {
+            at: e.at,
+            li: h('li', {}, h('span', {
+              class: 'at'
+            }, atText(e.at)), ' ', effectWords(e))
+          };
+        })));
+        did.sort((function(a, b) {
+          return a.at - b.at;
+        }));
+        if (did.length) {
           el.appendChild(h('ul', {
             class: 'scen-cmds',
-            'aria-label': 'Commands it would send'
-          }, s.commands.map((function(c) {
-            var cs = cmdSpec(c.command);
-            return h('li', {}, h('span', {
-              class: 'at'
-            }, atText(c.at)), fillText(' ' + devName(c.device) + (c.args && c.args.length ? ' (' + c.args.join(', ') + ')' : ''), h('span', {}, h('strong', {}, COMMAND_WORDS[c.command] || (cs ? cs.label : c.command)))));
+            'aria-label': 'What it would do'
+          }, did.map((function(d) {
+            return d.li;
           }))));
         } else {
           el.appendChild(h('p', {
             class: 'muted small',
             style: 'margin:6px 0 0'
-          }, 'No commands would be sent.'));
+          }, 'It would do nothing.'));
         }
         var note = s.gateNote || s.why;
         if (note) el.appendChild(h('p', {
@@ -17986,11 +18125,367 @@ function readyLight(l) {
       }
       box.appendChild(el);
     }));
-    if (check.coverage && check.coverage.note) box.appendChild(h('p', {
+    if (c.coverage && c.coverage.note) box.appendChild(h('p', {
       class: 'faint small',
       style: 'margin:8px 0 0'
-    }, check.coverage.note.charAt(0).toUpperCase() + check.coverage.note.slice(1) + '.'));
+    }, c.coverage.note.charAt(0).toUpperCase() + c.coverage.note.slice(1) + '.'));
   }
+  var wi = {
+    vals: {},
+    base: {},
+    result: null,
+    sig: '',
+    busy: false,
+    wanted: false,
+    seq: 0
+  };
+  function wiPad(n) {
+    return (n < 10 ? '0' : '') + n;
+  }
+  function wiNowTime() {
+    var d = new Date;
+    return wiPad(d.getHours()) + ':' + wiPad(d.getMinutes());
+  }
+  function wiDay(n) {
+    var d = new Date;
+    d.setDate(d.getDate() + (n || 0));
+    return d.getFullYear() + '-' + wiPad(d.getMonth() + 1) + '-' + wiPad(d.getDate());
+  }
+  function wiToday() {
+    return wiDay(0);
+  }
+  function wiChecks() {
+    var out = [], seen = {};
+    var leaves = function(n, path) {
+      if (!isObj(n)) return;
+      if (n.type === 'all' || n.type === 'any' || n.type === 'xor' || n.type === 'count') {
+        (n.of || []).forEach((function(x, i) {
+          leaves(x, path + '.of.' + i);
+        }));
+        return;
+      }
+      var invert = false, shown = n, shownPath = path;
+      if (n.type === 'not' && isObj(n.of) && [ 'all', 'any', 'xor', 'count', 'not' ].indexOf(n.of.type) < 0) {
+        invert = true;
+        n = n.of;
+        path = path + '.of';
+      } else if (n.type === 'not') {
+        leaves(n.of, path + '.of');
+        return;
+      }
+      if (n.type === 'triggeredBy' || n.type === 'waitOutcome' || !n.type) return;
+      var key = canonJson(n);
+      if (seen[key]) return;
+      seen[key] = true;
+      var words = h('span', {}, invert ? condWords(shown, false) : phrase('condition', n).parts).textContent.replace(/\s+/g, ' ').replace(/\s*\((T|F)\)$/, '').trim();
+      var now = truthAt(shownPath, shown);
+      out.push({
+        kind: 'check',
+        key: 'check:' + path,
+        path: path,
+        invert: invert,
+        label: words,
+        choices: [ 'true', 'false' ],
+        now: now === true ? 'true' : now === false ? 'false' : ''
+      });
+    };
+    var steps = function(list, path) {
+      (Array.isArray(list) ? list : []).forEach((function(st, i) {
+        if (!isObj(st)) return;
+        var p = path + '.' + i;
+        if (st.type === 'if') {
+          leaves(st.condition, p + '.condition');
+          (Array.isArray(st.elseIf) ? st.elseIf : []).forEach((function(b, j) {
+            if (isObj(b)) leaves(b.condition, p + '.elseIf.' + j + '.condition');
+          }));
+        }
+        [ 'then', 'otherwise', 'steps', 'actions' ].forEach((function(k) {
+          steps(st[k], p + '.' + k);
+        }));
+        (Array.isArray(st.elseIf) ? st.elseIf : []).forEach((function(b, j) {
+          if (isObj(b)) steps(b.then, p + '.elseIf.' + j + '.then');
+        }));
+        (Array.isArray(st.cases) ? st.cases : []).forEach((function(cs, j) {
+          if (isObj(cs)) steps(cs.then, p + '.cases.' + j + '.then');
+        }));
+      }));
+    };
+    leaves(doc.requiredExpression, 'requiredExpression');
+    (doc.triggers || []).forEach((function(t, i) {
+      if (isObj(t)) leaves(t.condition, 'triggers.' + i + '.condition');
+    }));
+    leaves(doc.conditions, 'conditions');
+    [ 'actions', 'onFailure', 'onCancel' ].forEach((function(k) {
+      steps(doc[k], k);
+    }));
+    return out;
+  }
+  function wiFields() {
+    return wiChecks();
+  }
+  function wiVal(f) {
+    if (f.kind === 'time') return wi.vals.at || wi.base.at;
+    return Object.prototype.hasOwnProperty.call(wi.vals, f.key) ? wi.vals[f.key] : f.now;
+  }
+  function wiControl(f, id) {
+    var set = function(v) {
+      wi.vals[f.key] = v;
+    };
+    if (f.kind === 'time') {
+      var t = wiVal(f);
+      var onTime = function(e) {
+        wi.vals.at = {
+          time: e.target.value,
+          date: wiVal(f).date
+        };
+      };
+      var onDate = function(e) {
+        wi.vals.at = {
+          time: wiVal(f).time,
+          date: e.target.value
+        };
+      };
+      return h('div', {
+        class: 'wi-time'
+      }, h('input', {
+        id: id,
+        type: 'time',
+        value: t.time,
+        oninput: onTime,
+        onchange: onTime
+      }), h('input', {
+        type: 'date',
+        value: t.date,
+        min: wiDay(-399),
+        max: wiDay(399),
+        'aria-label': 'Date',
+        oninput: onDate,
+        onchange: onDate
+      }));
+    }
+    var v = wiVal(f);
+    if (f.choices && f.choices.length) {
+      var opts = f.choices.slice();
+      if (v !== '' && opts.indexOf(v) < 0) opts.push(v);
+      if (v === '') opts.unshift('');
+      return h('select', {
+        id: id,
+        onchange: function(e) {
+          set(e.target.value);
+        }
+      }, opts.map((function(c) {
+        return h('option', {
+          value: c,
+          selected: c === v
+        }, c === '' ? f.kind === 'check' ? 'Not known' : 'Not set' : f.kind === 'mode' || f.kind === 'check' ? c : decamel(c));
+      })));
+    }
+    return h('input', {
+      id: id,
+      type: f.numeric ? 'number' : 'text',
+      value: v,
+      inputmode: f.numeric ? 'decimal' : null,
+      step: f.numeric ? 'any' : null,
+      placeholder: v === '' ? 'Not set' : null,
+      oninput: function(e) {
+        set(e.target.value);
+      }
+    });
+  }
+  function renderWhatIf() {
+    var box = $('whatif'), list = $('wi-fields');
+    if (!box || !list) return;
+    var ok = !!(check && check.validation && check.validation.activatable && (doc.triggers || []).length);
+    box.hidden = !ok;
+    $('wi-run').disabled = wi.busy;
+    $('wi-run').textContent = wi.busy ? 'Running…' : 'Run';
+    if (!ok) return;
+    if (list.contains(document.activeElement)) return;
+    var fields = wiFields();
+    wi.base = {
+      at: {
+        time: wiNowTime(),
+        date: wiToday()
+      }
+    };
+    fields.forEach((function(f) {
+      if (f.kind !== 'time') wi.base[f.key] = f.now;
+    }));
+    wi.fields = fields;
+    list.textContent = '';
+    fields.forEach((function(f, i) {
+      var id = 'wi-f' + i;
+      list.appendChild(h('label', {
+        for: id
+      }, f.label + (f.unit && f.unit.trim() ? ' (' + f.unit.trim() + ')' : '')));
+      list.appendChild(wiControl(f, id));
+    }));
+  }
+  function wiChanged() {
+    var out = [];
+    (wi.fields || []).forEach((function(f) {
+      if (f.kind === 'time') {
+        var t = wiVal(f), b = wi.base.at;
+        if (!t.time || t.time === b.time && t.date === b.date) return;
+        var day = t.date && t.date !== b.date ? realDate(t.date) && t.date >= wiDay(-399) && t.date <= wiDay(399) ? dateWords(t.date) + ', ' : null : '';
+        if (day === null) out.badDate = true;
+        if (day === null) return;
+        out.push({
+          f: f,
+          words: day + t.time,
+          at: day ? t.date + 'T' + t.time : t.time
+        });
+        return;
+      }
+      var v = wiVal(f);
+      if (v === f.now || v === '') return;
+      out[f.kind === 'mode' ? 'unshift' : 'push']({
+        f: f,
+        words: f.kind === 'mode' ? v : f.kind === 'check' ? f.label + ': ' + v : f.label + ' ' + (f.choices && f.choices.length ? decamel(v).toLowerCase() : v + (f.unit || '')),
+        value: v
+      });
+    }));
+    return out;
+  }
+  function runWhatIf() {
+    if (!check || !wi.fields) return;
+    var changed = wiChanged();
+    if (changed.badDate) {
+      toast('Choose a date within a year of today.', true);
+      return;
+    }
+    if (!changed.length) {
+      toast('Change a value first, then press Run.');
+      return;
+    }
+    if (checkInFlight) {
+      wi.wanted = true;
+      wi.busy = true;
+      renderWhatIf();
+      return;
+    }
+    var w = {};
+    var put = function(f, v) {
+      if (v === '' || v === null || v === undefined) return;
+      if (f.kind === 'mode') {
+        w.mode = v;
+        return;
+      }
+      if (f.kind === 'check') {
+        if (v !== f.now) (w.checks = w.checks || []).push({
+          path: f.path,
+          value: v === 'true' !== !!f.invert
+        });
+        return;
+      }
+      var val = f.numeric && !isNaN(Number(v)) ? Number(v) : f.type === 'boolean' ? v === 'true' : v;
+      if (f.kind === 'device') (w.devices = w.devices || []).push({
+        device: f.id,
+        attribute: f.attribute,
+        value: val
+      });
+      if (f.kind === 'variable') (w.variables = w.variables || []).push({
+        variable: f.id,
+        value: val
+      });
+    };
+    wi.fields.forEach((function(f) {
+      if (f.kind !== 'time') put(f, wiVal(f));
+    }));
+    changed.forEach((function(c) {
+      if (c.f.kind === 'time') w.at = c.at;
+    }));
+    defaultMatches(doc);
+    var ruleJson = JSON.stringify(doc), body = JSON.stringify({
+      rule: doc,
+      whatIf: w
+    });
+    wi.busy = true;
+    wi.wanted = false;
+    var seq = ++wi.seq;
+    checkInFlight = true;
+    renderWhatIf();
+    var done = function() {
+      wi.busy = false;
+      checkInFlight = false;
+      renderWhatIf();
+      if (checkWanted) {
+        checkWanted = false;
+        runCheck();
+      }
+    };
+    api('check', {
+      method: 'POST',
+      body: body
+    }).then((function(res) {
+      done();
+      if (seq !== wi.seq || JSON.stringify(doc) !== ruleJson) return;
+      if (!res || !res.whatIf) {
+        toast(res && res.message || 'The hub could not use those values. Nothing was simulated.', true);
+        return;
+      }
+      var used = res.whatIf.used || [];
+      var said = changed.filter((function(c) {
+        return used.indexOf(c.f.key) >= 0;
+      })).map((function(c) {
+        return c.words;
+      })).join(', ');
+      wi.result = {
+        res: res,
+        said: said || 'as now',
+        ruleJson: ruleJson
+      };
+      renderSimulation();
+    }), (function(err) {
+      done();
+      if (seq !== wi.seq) return;
+      toast('The hub could not run the what-if: ' + err.message, true);
+    }));
+  }
+  function resetWhatIf() {
+    wi.seq++;
+    wi.wanted = false;
+    if (!checkInFlight) wi.busy = false;
+    wi.vals = {};
+    wi.result = null;
+    if ($('wi-fields').contains(document.activeElement)) document.activeElement.blur();
+    if (check) renderSimulation();
+  }
+  $('wi-run').addEventListener('click', runWhatIf);
+  $('wi-reset').addEventListener('click', resetWhatIf);
+  function wiReveal() {
+    var a = document.activeElement, list = $('wi-fields');
+    if (!a || !list || !list.contains(a)) return;
+    var vv = window.visualViewport;
+    var top = (vv ? vv.offsetTop : 0) + 8;
+    var bottom = (vv ? vv.offsetTop + vv.height : window.innerHeight) - 12;
+    if (bottom - top < 60) return;
+    var r = a.getBoundingClientRect();
+    var delta = r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : r.top < top ? r.top - top : 0;
+    if (!delta) return;
+    var sc = a.parentElement;
+    while (sc && sc !== document.body && sc !== document.documentElement) {
+      var oy = getComputedStyle(sc).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && sc.scrollHeight > sc.clientHeight) break;
+      sc = sc.parentElement;
+    }
+    if (sc && sc !== document.body && sc !== document.documentElement) sc.scrollTop += delta; else window.scrollBy(0, delta);
+  }
+  var wiRevealDue = false;
+  function wiRevealSoon() {
+    if (!wiRevealDue) {
+      wiRevealDue = true;
+      requestAnimationFrame((function() {
+        wiRevealDue = false;
+        wiReveal();
+      }));
+    }
+  }
+  $('wi-fields').addEventListener('focusin', (function() {
+    wiRevealSoon();
+    setTimeout(wiReveal, 350);
+  }));
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', wiRevealSoon);
   function sheet(content) {
     var box = $('sheet');
     box.textContent = '';
@@ -21808,6 +22303,13 @@ function readyLight(l) {
     var b = $('btn-more');
     openPop(b, 'Rule', (function(body) {
       var items = [];
+      var flowRule = S.ham && S.ham.url && isObj(doc) ? hubRuleFor(doc.id) : null;
+      if (flowRule && flowRule.appId) {
+        items.push([ 'Flow diagram', function() {
+          closePop(false);
+          window.open(S.ham.url + '#focus=' + encodeURIComponent('a' + flowRule.appId), '_blank', 'noopener');
+        }, false, false, 'Open this rule\'s flow diagram in Automation Map, in a new tab' ]);
+      }
       items.push([ 'Replace / add alongside / remove...', function() {
         closePop(false);
         swapOpen();
@@ -22268,9 +22770,14 @@ function readyLight(l) {
       el.setAttribute('aria-label', word);
       el.title = word;
       el.firstChild.textContent = shut ? toShow : toHide;
+      var word2 = el.querySelector('.fold-word');
+      if (word2) {
+        word2.hidden = !shut;
+        el.classList.toggle('fold-shut', !!shut);
+      }
     };
     tab($('tab-left'), !!folded.left, 'Hide rule list', 'Show rule list', '‹', '›');
-    tab($('tab-right'), !!folded.right, 'Hide read-back', 'Show read-back', '›', '‹');
+    tab($('tab-right'), !!folded.right, 'Hide Check and Simulate', 'Show Check and Simulate', '›', '‹');
   }
   function scrollToRuleStart() {
     try {

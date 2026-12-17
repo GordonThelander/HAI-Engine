@@ -839,7 +839,7 @@ Object last = state.runtimeAnnouncedAt
 String when = last == null ? 'not yet' : runtimeClock().call(last as long)
 return "HAI Engine ${haiVersion()}${haiEnvLabel()}. ${live} rule${live == 1 ? '' : 's'} on this hub. Last summary: ${when}."
 }
-@Field static final String ENGINE_APP_VERSION = '1.0.7'
+@Field static final String ENGINE_APP_VERSION = '1.0.8'
 @Field static final int ENGINE_MAX_PROPOSALS = 20
 @Field static final java.util.concurrent.ConcurrentHashMap ENGINE_DRAFT_INV = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int ENGINE_MAX_ATTRIBUTES = 64
@@ -1013,7 +1013,36 @@ if (!sw.isEmpty()) inv.rmSwitched = sw
 try { ((Map) inv.variables).putAll(schemaHubVariableRows(getAllGlobalVars(), writable instanceof List ? writable : null)) }
 catch (Exception e) { log.warn "HAI Engine: hub variables could not be read (${e.message})" }
 schemaMarkConnectors(inv)
+if (forDoc != null && withValues) { try { Map seen = haiTimeSinceSeen(forDoc); if (!seen.isEmpty()) inv.lastSeen = seen } catch (Exception e) { } }
 return inv
+}
+Map haiTimeSinceSeen(Map doc) {
+Map out = [:]
+Map refs = (doc.refs ?: [:])
+Closure walk
+walk = { Object n ->
+if (n instanceof List) { ((List) n).each { walk(it) }; return }
+if (!(n instanceof Map)) return
+Map m = n
+if (m.type == 'timeSince' && m.attribute != null && m.containsKey('value') && m.seconds instanceof Number) {
+String dev = ((Map) refs.get(m.ref))?.id as String
+String key = "${dev}|${m.attribute}|${m.value}".toString()
+if (dev != null && !out.containsKey(key)) {
+def d = haiAllowedById([rtBareId(dev)]).values().find { true }
+long since = now() - (m.seconds as long) * 1000L - 60000L
+if (d != null) {
+List evs = (d.statesSince(m.attribute as String, new Date(since), [max: 50]) ?: []) as List
+long best = 0L
+evs.each { e -> if (e?.value?.toString() == m.value?.toString()) { long t = e.date.time as long; if (t > best) best = t } }
+if (best > 0L) out.put(key, best)
+else if (evs.size() < 50) out.put(key, -since)
+}
+}
+}
+m.each { k, v -> if (k != 'refs') walk(v) }
+}
+walk(doc)
+return out
 }
 boolean haiDocNames(Object node, String what) {
 if (node instanceof Map) {
@@ -1040,11 +1069,11 @@ HAI_SUN_CACHE.put(key, new LinkedHashMap(out))
 }
 return out
 }
-Map engineSun() { return haiSunCached('engine', ENGINE_SUN_DAYS as int) { engineSunNow() } }
+Map engineSun() { return haiSunCached('engine', (ENGINE_SUN_DAYS as int) + 1) { engineSunNow() } }
 Map engineSunNow() {
 Map out = [:]
 TimeZone tz = location.timeZone
-for (int i = 0; i < ENGINE_SUN_DAYS; i++) {
+for (int i = -1; i < ENGINE_SUN_DAYS; i++) {
 try {
 Date d = new Date(now() + i * 86400000L)
 Map s = getSunriseAndSunset(date: d)
@@ -1054,6 +1083,29 @@ out[d.format('yyyy-MM-dd', tz)] = [sunrise: s.sunrise.format('HH:mm', tz), sunse
 } catch (Exception e) { }
 }
 return out
+}
+void editorWhatIfSun(Map options, Object whatIf) {
+Object raw = whatIf instanceof Map ? ((Map) whatIf).at : null
+if (!(raw instanceof String) || ((String) raw).length() > 32) return
+String at = ((String) raw).trim()
+boolean dated = at ==~ /\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}/
+if (!dated && !(at ==~ /\d{1,2}:\d{2}/)) return
+try {
+TimeZone tz = location.timeZone
+java.time.ZoneId zone = java.time.ZoneId.of(tz.ID)
+java.time.LocalDate day = dated ? java.time.LocalDate.parse(at.substring(0, 10)) : java.time.Instant.ofEpochMilli(now()).atZone(zone).toLocalDate()
+long noon = day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+if (Math.abs(noon - now()) > 400L * 86400000L) return
+Map sun = new LinkedHashMap((Map) (options.sun ?: [:]))
+for (int i = -1; i < (dated ? ENGINE_SUN_DAYS : 0); i++) {
+Date d = new Date(noon + i * 86400000L)
+String key = d.format('yyyy-MM-dd', tz)
+if (sun.containsKey(key)) continue
+Map s = getSunriseAndSunset(date: d)
+if (s?.sunrise && s?.sunset) sun[key] = [sunrise: s.sunrise.format('HH:mm', tz), sunset: s.sunset.format('HH:mm', tz)]
+}
+options.sun = sun
+} catch (Exception e) { }
 }
 Map engineOpts(Map extra = [:]) {
 Map o = [now: now(), zone: location.timeZone.ID, effort: settings.engineEffort ?: 'high', activeRule: null,
@@ -2434,7 +2486,23 @@ all.findAll { k, v -> ((Map) v).haiRuleId != ruleId || ((Map) v).phase == 'switc
 }
 if (after != null) haiAnnounceSwitched()
 }
-void haiAutomationMapSeen(Object seen) { state.haiAmSeen = seen == true }
+void haiAutomationMapSeen(Object seen, Object am = null) {
+state.haiAmSeen = seen == true
+Map a = am instanceof Map ? am : null
+Map keep = seen == true && a?.appId != null ? [id: a.appId as String, version: a.version == null ? null : a.version as String] : null
+if (keep != state.haiAm) state.haiAm = keep
+}
+@Field static final String HAM_FOCUS_MIN = '2.4.64'
+Map haiHamLink() {
+Map a = state.haiAmSeen == true && state.haiAm instanceof Map ? state.haiAm : null
+if (a?.id == null || a.version == null) return null
+List x = (a.version as String).tokenize('.-').take(3).collect { String p -> p.isInteger() ? p as int : 0 }
+List y = HAM_FOCUS_MIN.tokenize('.').collect { String p -> p as int }
+int by = 0
+for (int i = 0; i < 3 && by == 0; i++) by = (i < x.size() ? x[i] as int : 0) <=> (y[i] as int)
+if (by < 0) return null
+return [url: "/installedapp/configure/${a.id}".toString(), version: a.version]
+}
 void haiMigrationRecord(Map pairs, String rmId = null, Boolean rmPaused = null, Map base = null) {
 HAI_APPS_SEEN.remove(app.id as String)
 if (pairs != null) {
@@ -3414,6 +3482,7 @@ if (own != null) inv.ruleVariables = own
 if (timeCheck) timing.inventoryMs = now() - inventoryStarted
 long optionsStarted = timeCheck ? now() : 0L
 Map options = route == 'runtime' ? [:] : engineOpts(route == 'rule' ? [withCheck: true] : [:])
+if (route == 'check' && checkBody instanceof Map) editorWhatIfSun(options, ((Map) checkBody).whatIf)
 if (route in ['check', 'rule', 'export', 'import']) options.checker = { Map r -> checkerCall(r) }
 if (timeCheck) timing.optionsMs = now() - optionsStarted
 if (timeCheck) {
@@ -3425,6 +3494,7 @@ out = editorApi(route, [body: checkBody, params: [id: params?.id]], store, inv, 
 [spending: spending, version: haiVersion(), environment: HAI_ENVIRONMENT,
 runtimeUrl: "/installedapp/configure/${app.id}".toString(),
 migrationUrl: route == 'state' ? haiMigrationPageUrl() : null,
+ham: route == 'state' ? haiHamLink() : null,
 shadowLights: route == 'state' ? haiShadowLights() : null,
 migrated: route == 'state' ? haiMigratedIds() : null,
 reportUrl: HAI_REPORT_URL,
@@ -6205,6 +6275,8 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
+String did = rSinceVerb(doc, c)
+if (did != null) return "${did} ${below ? 'less than' : 'more than'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
@@ -6242,6 +6314,14 @@ List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "${neg ? 'not ' : ''}started by ${started.join(' or ')}".toString()
 }
 return neg ? null : "[unrecognised condition ${c.type}]".toString()
+}
+@Field static final Map RENDER_SINCE_VERBS = [
+contact : [open: 'opened', closed: 'closed'], door: [open: 'opened', closed: 'closed'], valve: [open: 'opened', closed: 'closed'],
+windowShade: [open: 'opened', closed: 'closed'], switch: [on: 'turned on', off: 'turned off'], lock: [locked: 'locked', unlocked: 'unlocked'],
+presence: [present: 'arrived', 'not present': 'left'], motion: [active: 'detected motion', inactive: 'stopped detecting motion']]
+String rSinceVerb(Map doc, Map c) {
+Object v = c.containsKey('value') ? ((Map) (RENDER_SINCE_VERBS[c.attribute as String] ?: [:])).get(c.value as String) : null
+return v == null ? null : "${rName(doc, c.ref)} ${v}".toString()
 }
 String rSinceWhat(Map doc, Map c) {
 String who = rName(doc, c.ref)
@@ -6871,7 +6951,7 @@ return s.length() > max ? s.substring(0, max) + '...' : s
 @Field static final int EDITOR_MAX_ID_CHARS = 64
 @Field static final String EDITOR_EFFECTS = "Save draft keeps this rule here, in the editor, and changes nothing on the hub. Activate on hub (Update on hub for a rule already there) is the one that puts it live, and HAI checks it before it runs. Run rule runs the hub's version once, now."
 @Field static final String EDITOR_PAGE_FILE = 'hai-editor.html'
-@Field static final String EDITOR_PAGE_SHA256 = '52b366df92a517825ff16507b5bbafe1ffa37e5dcd8671e812c1c7251663c6b1'
+@Field static final String EDITOR_PAGE_SHA256 = '4ea78acbce6fe0a1192daa91edfbebf106493b6c0c4925b1050a545fb9c7fe14'
 @Field static final String EDITOR_SPECS_FILE = 'hai-editor-specs.json'
 @Field static final String EDITOR_SPECS_SHA256 = '3f09fe3b08795ca34f5af51b6a42d3c18f1f6341890067f2af14410150929e9a'
 @Field static final int EDITOR_MAX_OTHER_COMMANDS = 200
@@ -7030,6 +7110,7 @@ environment : extra.environment,
 spending : extra.spending,
 runtimeUrl : extra.runtimeUrl,
 migrationUrl: extra.migrationUrl,
+ham : extra.ham,
 shadowLights: extra.shadowLights,
 migrated : extra.migrated,
 reportUrl : extra.reportUrl,
@@ -7432,7 +7513,7 @@ List rules = ((((Map) sum).rules ?: []) as List).findAll { it instanceof Map }.c
 Map r = fresh != null && ((Map) o).id == fresh.id ? ((Map) o) + fresh : o
 [id: r.id as String, name: r.name as String, state: r.state as String, version: r.version, paused: r.paused == true, ruleHash: r.ruleHash as String,
 readable: r.readable == null ? null : r.readable == true, invocable: r.invocable == null ? null : r.invocable == true, recent: ((r.recent ?: []) as List).collect { it as String }.take(TL_SUMMARY_ITEMS_EDITOR),
-readAt: r.readAt]
+readAt: r.readAt, appId: r.appId == null ? null : r.appId as String]
 }
 Map ls = ((Map) sum).lastSubmit instanceof Map ? ((Map) sum).lastSubmit : null
 Map sf = ((Map) sum).stageFailure instanceof Map ? ((Map) sum).stageFailure : null
@@ -7655,7 +7736,7 @@ return [status: 202, body: body, payload: out.payload]
 }
 @Field static final String RT_ENGINE = 'HAI-1'
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '0c39d80df75edd99'
+@Field static final String RT_CHILD_BUILD = 'ae1820d48d89f486'
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
 @Field static final long RT_CLAIM_MS = 600000L
@@ -7976,7 +8057,11 @@ d."${cmd}"(*a)
 }
 List rtRunEntries(Map t) {
 List out = new ArrayList((List) t.head)
-if ((t.dropped as int) > 0) out << [w: 'truncated', dropped: t.dropped]
+if ((t.dropped as int) > 0) {
+Map marker = [w: 'truncated', dropped: t.dropped]
+if (t.cutCounts instanceof Map && !((Map) t.cutCounts).isEmpty()) marker.counted = t.cutCounts
+out << marker
+}
 out.addAll((List) t.tail)
 return out
 }
@@ -9796,8 +9881,11 @@ return lines ? (lines[0] as String).replaceFirst(/^\s*1\. /, '') : "${r.command}
 List tlFailedConditions(Map doc, List c) {
 List out = []
 ((List) (c ?: [])).each { Object o ->
-List kv = (o as String).split('=') as List
-if (kv.size() != 2 || !(kv[1] in ['F', 'U'])) return
+String x = o as String
+int eq = x.indexOf('=')
+String code = eq < 0 || eq + 1 >= x.length() ? null : x.substring(eq + 1, eq + 2)
+if (code == null || !(code in ['F', 'U']) || (x.length() > eq + 2 && x.charAt(eq + 2) != (':' as char))) return
+List kv = [x.substring(0, eq), code]
 Object node = tlNode(doc, kv[0] as String)
 if (!(node instanceof Map) || ((Map) node).type in ['all', 'any', 'not', 'xor', 'count']) return
 out << "\"${renderCondition(doc, (Map) node)}\" ${kv[1] == 'F' ? 'was false' : 'could not be read'}".toString()
@@ -9943,6 +10031,7 @@ Map out = [id: e.ruleId, name: row.name, state: e.state, version: e.epoch, ruleH
 paused: s?.paused ?: false, readable: s != null, invocable: tlInvocable((Map) (s?.doc ?: e.doc)), recent: recent]
 Map last = tlLastRun(s)
 if (last != null) out.putAll(last)
+if (e.childId != null) out.appId = e.childId as String
 String power = tlHubPower((Map) (s?.doc ?: e.doc))
 if (power != null) out.hubPower = power
 return out
@@ -10039,8 +10128,10 @@ return (links ?: [:]).findAll { k, v -> live.contains(k as String) }
 List tlSummaryPartialRows(Collection entries, List paused, Closure nameOf) {
 return tlNewestFirst(entries).collect { Object eo ->
 Map e = eo
-[id: e.ruleId, name: nameOf.call(e), state: e.state, version: e.epoch, ruleHash: ((e.ruleHash ?: '') as String).take(12),
+Map row = [id: e.ruleId, name: nameOf.call(e), state: e.state, version: e.epoch, ruleHash: ((e.ruleHash ?: '') as String).take(12),
 paused: e.state == 'active' && (paused ?: []).contains(e.ruleId as String), recent: [], changedAt: e.updatedAt]
+if (e.childId != null) row.appId = e.childId as String
+row
 }
 }
 List tlSummaryUnread(List rows, Map cache, List paused = []) {
@@ -10594,4 +10685,4 @@ Map m = [ok: false, code: code, message: message]
 m.putAll(extra ?: [:])
 return m
 }
-@Field static final String CHECKER_BUILD = '0748aa19eea17d84'
+@Field static final String CHECKER_BUILD = 'e83a5e33d76c8c5f'
