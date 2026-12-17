@@ -975,8 +975,10 @@ detailWhy = null
 if (reuse) amGone = decode?.code == 'HAM_UNINSTALLED'
 if (!reuse) {
 boolean seen = decode != null && decode.ok != false && !amGone
-if (state.amSeenSent != seen) {
-try { parent.haiAutomationMapSeen(seen); state.amSeenSent = seen } catch (Throwable t) { log.warn "HAI Migration: could not tell the Engine about Automation Map: ${t.message}" }
+Map amWho = seen ? [appId: ((Map) (decode?.instance ?: [:])).appId, version: decode?.sourceVersion] : null
+String amKey = amWho == null ? '' : "${amWho.appId}|${amWho.version}".toString()
+if (state.amSeenSent != seen || state.amWhoSent != amKey) {
+try { parent.haiAutomationMapSeen(seen, amWho); state.amSeenSent = seen; state.amWhoSent = amKey } catch (Throwable t) { log.warn "HAI Migration: could not tell the Engine about Automation Map: ${t.message}" }
 }
 }
 if (reads != null && !reuse) reads.putAll([decode: decode, detail: detail, detailWhy: detailWhy])
@@ -1793,6 +1795,8 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
+String did = rSinceVerb(doc, c)
+if (did != null) return "${did} ${below ? 'less than' : 'more than'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
@@ -1830,6 +1834,14 @@ List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "${neg ? 'not ' : ''}started by ${started.join(' or ')}".toString()
 }
 return neg ? null : "[unrecognised condition ${c.type}]".toString()
+}
+@Field static final Map RENDER_SINCE_VERBS = [
+contact : [open: 'opened', closed: 'closed'], door: [open: 'opened', closed: 'closed'], valve: [open: 'opened', closed: 'closed'],
+windowShade: [open: 'opened', closed: 'closed'], switch: [on: 'turned on', off: 'turned off'], lock: [locked: 'locked', unlocked: 'unlocked'],
+presence: [present: 'arrived', 'not present': 'left'], motion: [active: 'detected motion', inactive: 'stopped detecting motion']]
+String rSinceVerb(Map doc, Map c) {
+Object v = c.containsKey('value') ? ((Map) (RENDER_SINCE_VERBS[c.attribute as String] ?: [:])).get(c.value as String) : null
+return v == null ? null : "${rName(doc, c.ref)} ${v}".toString()
 }
 String rSinceWhat(Map doc, Map c) {
 String who = rName(doc, c.ref)

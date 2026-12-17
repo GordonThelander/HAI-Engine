@@ -194,6 +194,7 @@ if (best == null || at < best) best = at
 }
 return best
 }
+@Field static final int RULE_HISTORY_EVENTS = 50
 @Field static final List RULE_COLD_RT_KEYS = ['docs', 'writableVariables', 'knownRules']
 @Field static final List RULE_COLD_PARTS = ['cold', 'trace', 'shadow']
 @Field static final java.util.concurrent.ConcurrentHashMap RULE_COLD = new java.util.concurrent.ConcurrentHashMap()
@@ -346,6 +347,7 @@ loadTrace : { Object u -> ruleTraceHeld() },
 saveTrace : { Map m -> ruleTraceKeep(m) },
 attributes : { Object dev -> def d = ruleDevice(dev as String); d == null ? null : rtDeviceAttributes(d) },
 deviceName : { Object dev -> ruleDevice(dev as String)?.displayName?.toString() },
+lastEvent : { List a -> ruleLastEvent(a[0] as String, a[1] as String, a[2], a[3] as long) },
 quiet : { Object q -> if (state.haiQuiet != q) { if (q == null) state.remove('haiQuiet') else state.haiQuiet = q } },
 execId : { Object u -> "${now()}-${UUID.randomUUID()}".toString() },
 selfId : { Object u -> app.id?.toString() },
@@ -448,6 +450,19 @@ if (had != null) text = new String(had, 'UTF-8') + text
 }
 if (text.length() > NET_MAX_BODY_CHARS) throw new Exception("the file would be ${text.length()} characters, over ${NET_MAX_BODY_CHARS}".toString())
 uploadHubFile(name, text.getBytes('UTF-8'))
+}
+Long ruleLastEvent(String dev, String attr, Object value, long since) {
+def d = ruleDevice(dev)
+if (d == null) return null
+try {
+List evs = (d.statesSince(attr, new Date(since), [max: RULE_HISTORY_EVENTS]) ?: []) as List
+Long best = 0L
+evs.each { e -> if (e?.value?.toString() == value?.toString()) { long t = e.date.time as long; if (t > best) best = t } }
+if (best == 0L && evs.size() >= RULE_HISTORY_EVENTS) return null
+return best
+} catch (Throwable t) {
+return null
+}
 }
 def ruleDevice(String dev) {
 String want = rtBareId(dev)
@@ -2472,10 +2487,12 @@ Map beforeSeen = [:]
 ((List) (doc.triggers ?: [])).eachWithIndex { Object t, int ti ->
 Map trig = t
 if (coreTriggerMatches(w, rec, trig, ti, adm)) {
+if (w.triggersMatched instanceof List) ((List) w.triggersMatched) << "${rec.id}|${ti}".toString()
 if (doc.requiredExpression != null && before == null) before = coreRequired(w, rec, adm, beforeSeen)
 Map cause = [kind: trig.kind, trigger: ti, seq: adm.seq]
 if (before != null) cause.required = before
 if (before != null && before != LOGIC_TRUE) cause.requiredLeaf = coreFailingLeaf((List) beforeSeen.trace)
+if (before == LOGIC_TRUE && beforeSeen.trace instanceof List) cause.requiredTrace = beforeSeen.trace
 coreConsider(w, rec, coreEventSaid(event, cause), ((event.depth ?: 0) as int))
 }
 }
@@ -2572,7 +2589,9 @@ if (doc.requiredExpression != null && cause.kind != 'manual') {
 Map reqSeen = [:]
 Object reqLeaf = cause.remove('requiredLeaf')
 String req = (cause.remove('required') ?: coreRequired(w, rec, null, reqSeen)) as String
+if (req == LOGIC_TRUE && reqSeen.trace instanceof List && !cause.containsKey('requiredTrace')) cause.requiredTrace = reqSeen.trace
 if (req != LOGIC_TRUE) {
+cause.remove('requiredTrace')
 if (reqLeaf == null) reqLeaf = coreFailingLeaf((List) reqSeen.trace)
 if (w.reqQuiet == true && cause.kind in CORE_GATED_CAUSES) return 'requiredExpression'
 Map entry = [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]
@@ -2582,7 +2601,7 @@ coreLog(w, 'notAdmitted', entry); return 'requiredExpression'
 }
 Map ct = cause.trigger != null && cause.kind != 'manual' ? ((List) (doc.triggers ?: []))[cause.trigger as int] : null
 if (ct?.condition != null) {
-Map ctOut = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeaf(w, doc, node, false, cause) }
+Map ctOut = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeafAsked(w, doc, node, false, cause) }
 String cv = ctOut.value as String
 if (cv != LOGIC_TRUE) {
 Map entry = [rule: rec.id, why: 'triggerCondition', value: cv, cause: cause.kind]
@@ -2618,6 +2637,7 @@ if (rec.queue.size() >= limit) {
 coreLog(w, 'queueOverflow', [rule: rec.id, limit: limit]); return 'queueOverflow'
 }
 cause.queued = true
+cause.remove('requiredTrace')   // a queued run keeps its cause in state; the record of the check is not kept
 rec.queue << cause
 coreLog(w, 'queued', [rule: rec.id, depth: rec.queue.size()])
 return null
@@ -2639,7 +2659,7 @@ Map doc = rec.doc
 Map ev = adm?.event
 if (ev?.kind == 'attribute' && adm.previous != null) w.hypothetical = [device: ev.device, attribute: ev.attribute, cell: adm.previous]
 try {
-Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeaf(w, doc, node, false, null) }
+Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeafAsked(w, doc, node, false, null) }
 if (seen != null) seen.trace = out.trace
 return out.value as String
 } finally { w.remove('hypothetical') }
@@ -2695,7 +2715,27 @@ Long last = null
 if (node.attribute != null) {
 Map cur = coreRead(w, dev, node.attribute)
 if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
-else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
+else {
+String key = "${dev}|${node.attribute}|${node.value}".toString()
+Long kept = ((Map) (w.lastSeen ?: [:])).get(key) as Long
+long need = node.seconds instanceof Number ? (node.seconds as long) * 1000L : -1L
+if (kept != null && kept >= 0L) last = kept
+else if (kept != null && need >= 0L && coreNow(w) - (-kept) >= need) last = (-kept) - 1L
+Closure history = corePort(w, 'lastEvent')
+Set missed = (Set) (w.lastSeenMissed instanceof Set ? w.lastSeenMissed : [] as Set)
+if (last == null && history != null && need >= 0L && !missed.contains(key)) {
+long since = coreNow(w) - need - 60000L
+Object got = history(dev, node.attribute, node.value, since)
+if (got instanceof Number) {
+long g = got as long
+last = g > 0L ? g : since - 1L
+Map seen = new LinkedHashMap((Map) (w.lastSeen ?: [:])); seen.put(key, g > 0L ? g : -since); w.lastSeen = seen
+} else {
+missed << key
+w.lastSeenMissed = missed
+}
+}
+}
 } else {
 ((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
 Long t = coreRead(w, dev, a)?.ts as Long
@@ -2725,7 +2765,7 @@ if (doc.conditions == null) return LOGIC_TRUE
 if (cause?.kind == 'manual') { coreLog(w, 'gate', [rule: rec.id, value: LOGIC_TRUE, why: 'runNow']); return LOGIC_TRUE }
 boolean regexRefused = false
 Map out = logicEvaluate((Map) doc.conditions) { Map node, String path ->
-List seen = coreLeaf(w, doc, node, needFresh, cause)
+List seen = coreLeafAsked(w, doc, node, needFresh, cause)
 Object evidence = seen.size() > 1 ? seen[1] : null
 if ((evidence instanceof String && ((String) evidence).startsWith('the regex input is ')) ||
 (evidence instanceof List && ((List) evidence).any { it instanceof String && ((String) it).startsWith('the regex input is ') })) regexRefused = true
@@ -2797,6 +2837,13 @@ case 'atLeast': return a >= b ? LOGIC_TRUE : LOGIC_FALSE
 case 'atMost': return a <= b ? LOGIC_TRUE : LOGIC_FALSE
 }
 return LOGIC_UNKNOWN
+}
+List coreLeafAsked(Map w, Map doc, Map node, boolean needFresh = false, Map cause = null, Map run = null) {
+if (w.whatIfChecks instanceof Map) {
+Object forced = ((Map) w.whatIfChecks).get(jsonCanonicalise(node))
+if (forced != null) return [forced as String, 'what if']
+}
+return coreLeaf(w, doc, node, needFresh, cause, run)
 }
 List coreLeaf(Map w, Map doc, Map node, boolean needFresh = false, Map cause = null, Map run = null) {
 String type = node.type as String
@@ -2950,6 +2997,7 @@ void coreStartRun(Map w, Map rec, Map cause, int depth) {
 w.nextRun = w.nextRun + 1
 String rid = "run${w.nextRun}".toString()
 Map doc = rec.doc
+List reqTrace = cause.remove('requiredTrace')
 cause.started = true
 Map run = [id: rid, rule: rec.id, epoch: rec.epoch, status: 'running', cause: cause,
 frames: [[list: (doc.actions ?: []), index: 0]], wait: null,
@@ -2959,6 +3007,7 @@ w.runs.put(rid, run)
 ((Set) rec.running).add(rid)
 if (rec.inheritHolds) { run.holds = rec.inheritHolds; run.heldFrom = rec.inheritFrom ?: []; rec.remove('inheritHolds'); rec.remove('inheritFrom') }
 coreLog(w, 'runStarted', [run: rid, rule: rec.id, epoch: rec.epoch, cause: cause.kind])
+if (reqTrace != null) coreLog(w, 'decision', [run: rid, path: 'requiredExpression', value: LOGIC_TRUE, trace: reqTrace])
 if (cause.containsKey('input')) {
 Closure writeVariable = corePort(w, 'writeVariable')
 writeVariable(coreVarId(rec.id, RULE_INPUT_ID), [value: cause.input, writtenBy: rid, at: coreNow(w)])
@@ -3027,7 +3076,13 @@ if (vals.switch == 'off') CAPTURE_OFF_DROPS.each { vals.remove(it) }
 kept.put(dev, vals)
 }
 rec.captured = kept
-coreLog(w, 'captured', [run: run.id, devices: ((List) a.refs).size(), path: path])
+List vals = []
+((List) a.refs).each { Object k ->
+String dev = coreRefId(doc, k)
+Object kv = dev != null ? kept.get(dev) : null
+if (kv instanceof Map) ((Map) kv).each { Object at, Object v -> vals << "${dev} ${at}=${v}".toString() }
+}
+coreLog(w, 'captured', [run: run.id, devices: ((List) a.refs).size(), path: path, values: vals])
 return
 }
 if (type == 'restore') {
@@ -3279,7 +3334,7 @@ branches << [condition: b.condition, then: b.then, path: "${path}.elseIf.${i}.th
 }
 for (Object bo : branches) {
 Map b = bo
-Map out = logicEvaluate((Map) b.condition) { Map node, String p -> coreLeaf(w, doc, node, run.recovering == true, run.cause, run) }
+Map out = logicEvaluate((Map) b.condition) { Map node, String p -> coreLeafAsked(w, doc, node, run.recovering == true, run.cause, run) }
 coreLog(w, 'decision', [run: run.id, path: path, value: out.value, trace: out.trace])
 if (out.value == LOGIC_TRUE) {
 ((List) run.frames) << [list: (b.then ?: []), index: 0, path: b.path]
@@ -4387,7 +4442,7 @@ if (v != LOGIC_TRUE) ((Map) rec.durations).remove("fired:${ti}".toString())
 }
 boolean coreDurationCondition(Map w, Map doc, Map trig) {
 if (!(trig.condition instanceof Map) || !coreConditionHeard(doc, trig.condition)) return true
-return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeaf(w, doc, node, false) }.value == LOGIC_TRUE
+return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeafAsked(w, doc, node, false) }.value == LOGIC_TRUE
 }
 boolean coreConditionHeard(Map doc, Map node) {
 if (node == null) return true
@@ -5252,7 +5307,7 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final String SHADOW_DONE_EVENT = 'haiShadowDone'
 @Field static final int SHADOW_RUNS = 20
 @Field static final String RT_VERSION = 'HAI-1/m5b-0.2.0-dev'
-@Field static final String RT_CHILD_BUILD = '0c39d80df75edd99'
+@Field static final String RT_CHILD_BUILD = 'ae1820d48d89f486'
 @Field static final long RT_GRACE_MS = 30000L
 @Field static final long RT_WATCHDOG_EVERY_MS = 900000L
 @Field static final long RT_RECOVERY_MS = 120000L
@@ -5266,6 +5321,8 @@ if (v instanceof List) ((List) v).each { Object e -> if (e instanceof Map && ((M
 @Field static final int RT_TRACE_MIN_RUNS = 3
 @Field static final int RT_TRACE_ENTRY_BYTES = 256
 @Field static final int RT_TRACE_TEXT_CHARS = 64
+@Field static final int RT_TRACE_READ_CHARS = 24
+@Field static final int RT_CUT_KEYS = 8
 @Field static final int RT_REJECTIONS = 8
 @Field static final java.util.concurrent.ConcurrentHashMap RT_TRACES = new java.util.concurrent.ConcurrentHashMap()
 @Field static final int RT_TRACE_SAVED_BYTES = 1536
@@ -5904,6 +5961,7 @@ Map kept = new LinkedHashMap(r)
 kept.head = head.take(RT_TRACE_SAVED_SIDE)
 kept.tail = tail
 kept.dropped = ((r.dropped ?: 0) as int) + rest.size() - tail.size()
+rtCountCut(kept, rest.take(rest.size() - tail.size()))
 ((List) out.runs) << kept
 }
 ['notes', 'rejections'].each { String k ->
@@ -5933,6 +5991,7 @@ List tail = r.tail
 int was = head.size() + tail.size()
 r.head = head.take(2)
 r.tail = tail.size() > 2 ? tail.drop(tail.size() - 2) : tail
+rtCountCut(r, head.drop(2) + (tail.size() > 2 ? tail.take(tail.size() - 2) : []))
 r.dropped = ((r.dropped ?: 0) as int) + was - ((List) r.head).size() - ((List) r.tail).size()
 }
 return out
@@ -5941,6 +6000,12 @@ Map rtEncodeWorld(Map w) {
 Map out = [:]
 ['seq', 'nextRun', 'nextToken', 'blocked', 'ledger', 'latestIntent', 'verifyMs', 'seenSources', 'holds', 'gaps'].each {
 out.put(it, w.get(it))
+}
+if (w.lastSeen instanceof Map && !((Map) w.lastSeen).isEmpty()) {
+Set asked = [] as Set
+((Map) w.rules).values().each { Object r -> if (((Map) r).doc instanceof Map) asked.addAll((List) coreTimeSinceKeys((Map) r)) }
+Map kept = ((Map) w.lastSeen).findAll { k, v -> asked.contains(k) }
+if (!kept.isEmpty()) out.lastSeen = kept
 }
 out.occurrences = new ArrayList((Collection) w.occurrences)
 Map rules = [:]
@@ -5985,7 +6050,7 @@ return at
 Map rtDecodeWorld(Map rt, Map enc) {
 Map w = coreNewWorld()
 if (enc == null) return w
-['seq', 'nextRun', 'nextToken', 'blocked', 'ledger', 'latestIntent', 'verifyMs', 'seenSources', 'holds', 'gaps'].each {
+['seq', 'nextRun', 'nextToken', 'blocked', 'ledger', 'latestIntent', 'verifyMs', 'seenSources', 'holds', 'gaps', 'lastSeen'].each {
 if (enc.get(it) != null) w.put(it, enc.get(it))
 }
 w.seq = (w.seq as long)
@@ -6163,6 +6228,7 @@ readBack : { String dev, Object attr -> rtReadBack(ctx, dev, attr as String) },
 readMode : { Object unused -> rtModeRead(ctx) },
 recordMode : { Object v -> rt.modeSeen = v },
 readVariable : { Object id -> rtVariableRead(ctx, id as String) },
+lastEvent : { String dev, Object attr, Object v, long since -> (Long) rtCall(plat, 'lastEvent', [dev, attr, v, since]) },
 writeVariable: { Object id, Map cell -> rtVariableWrite(ctx, id as String, cell) },
 subscribe : { String ruleId, Map doc -> rtGatePrime(ctx, false); rtSubscribe(ctx, doc) },
 unsubscribe : { String ruleId -> rtUnsubscribe(ctx) },
@@ -7434,6 +7500,12 @@ Map m = n
 String code = [(LOGIC_TRUE): 'T', (LOGIC_FALSE): 'F', (LOGIC_UNKNOWN): 'U'].get(m.value) ?: 'N'
 "${m.path}=${code}".toString()
 }
+List read = ((List) v).findAll { Object n -> ((Map) n).saw != null }.collect { Object n ->
+Map m = n
+String said = (m.saw instanceof List ? ((List) m.saw).join(',') : m.saw.toString())
+"${m.path}:${said.take(RT_TRACE_READ_CHARS)}".toString()
+}
+if (read) out.r = read
 return
 }
 out.put(k, v)
@@ -7459,8 +7531,21 @@ List tail = t.tail
 if (head.size() < RT_TRACE_HEAD) { head << e; return }
 tail << e
 if (tail.size() > RT_TRACE_TAIL) {
-tail.remove(0)
+Map gone = tail.remove(0)
 t.dropped = (t.dropped as int) + 1
+rtCountCut(t, [gone])
+}
+}
+void rtCountCut(Map t, List entries) {
+entries.each { Object o ->
+Map gone = o
+String key = gone.w == 'requested' ? (gone.device != null ? "requested:${gone.device}".toString() : 'requested') :
+gone.w in ['modeSet', 'variableWritten'] ? gone.w as String : null
+if (key == null) return
+Map cut = new LinkedHashMap((Map) (t.cutCounts ?: [:]))
+if (!cut.containsKey(key) && cut.size() >= RT_CUT_KEYS && key.startsWith('requested')) key = 'requested'
+cut.put(key, ((cut.get(key) ?: 0) as int) + 1)
+t.cutCounts = cut
 }
 }
 Map rtCapEntry(Map e) {
@@ -7509,7 +7594,11 @@ if (trace.unmatched == null) trace.unmatched = [:]
 }
 List rtRunEntries(Map t) {
 List out = new ArrayList((List) t.head)
-if ((t.dropped as int) > 0) out << [w: 'truncated', dropped: t.dropped]
+if ((t.dropped as int) > 0) {
+Map marker = [w: 'truncated', dropped: t.dropped]
+if (t.cutCounts instanceof Map && !((Map) t.cutCounts).isEmpty()) marker.counted = t.cutCounts
+out << marker
+}
 out.addAll((List) t.tail)
 return out
 }

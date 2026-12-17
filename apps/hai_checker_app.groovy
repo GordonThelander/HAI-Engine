@@ -3635,10 +3635,12 @@ Map beforeSeen = [:]
 ((List) (doc.triggers ?: [])).eachWithIndex { Object t, int ti ->
 Map trig = t
 if (coreTriggerMatches(w, rec, trig, ti, adm)) {
+if (w.triggersMatched instanceof List) ((List) w.triggersMatched) << "${rec.id}|${ti}".toString()
 if (doc.requiredExpression != null && before == null) before = coreRequired(w, rec, adm, beforeSeen)
 Map cause = [kind: trig.kind, trigger: ti, seq: adm.seq]
 if (before != null) cause.required = before
 if (before != null && before != LOGIC_TRUE) cause.requiredLeaf = coreFailingLeaf((List) beforeSeen.trace)
+if (before == LOGIC_TRUE && beforeSeen.trace instanceof List) cause.requiredTrace = beforeSeen.trace
 coreConsider(w, rec, coreEventSaid(event, cause), ((event.depth ?: 0) as int))
 }
 }
@@ -3735,7 +3737,9 @@ if (doc.requiredExpression != null && cause.kind != 'manual') {
 Map reqSeen = [:]
 Object reqLeaf = cause.remove('requiredLeaf')
 String req = (cause.remove('required') ?: coreRequired(w, rec, null, reqSeen)) as String
+if (req == LOGIC_TRUE && reqSeen.trace instanceof List && !cause.containsKey('requiredTrace')) cause.requiredTrace = reqSeen.trace
 if (req != LOGIC_TRUE) {
+cause.remove('requiredTrace')
 if (reqLeaf == null) reqLeaf = coreFailingLeaf((List) reqSeen.trace)
 if (w.reqQuiet == true && cause.kind in CORE_GATED_CAUSES) return 'requiredExpression'
 Map entry = [rule: rec.id, why: 'requiredExpression', value: req, cause: cause.kind]
@@ -3745,7 +3749,7 @@ coreLog(w, 'notAdmitted', entry); return 'requiredExpression'
 }
 Map ct = cause.trigger != null && cause.kind != 'manual' ? ((List) (doc.triggers ?: []))[cause.trigger as int] : null
 if (ct?.condition != null) {
-Map ctOut = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeaf(w, doc, node, false, cause) }
+Map ctOut = logicEvaluate((Map) ct.condition) { Map node, String p -> coreLeafAsked(w, doc, node, false, cause) }
 String cv = ctOut.value as String
 if (cv != LOGIC_TRUE) {
 Map entry = [rule: rec.id, why: 'triggerCondition', value: cv, cause: cause.kind]
@@ -3781,6 +3785,7 @@ if (rec.queue.size() >= limit) {
 coreLog(w, 'queueOverflow', [rule: rec.id, limit: limit]); return 'queueOverflow'
 }
 cause.queued = true
+cause.remove('requiredTrace')   // a queued run keeps its cause in state; the record of the check is not kept
 rec.queue << cause
 coreLog(w, 'queued', [rule: rec.id, depth: rec.queue.size()])
 return null
@@ -3802,7 +3807,7 @@ Map doc = rec.doc
 Map ev = adm?.event
 if (ev?.kind == 'attribute' && adm.previous != null) w.hypothetical = [device: ev.device, attribute: ev.attribute, cell: adm.previous]
 try {
-Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeaf(w, doc, node, false, null) }
+Map out = logicEvaluate((Map) doc.requiredExpression) { Map node, String p -> coreLeafAsked(w, doc, node, false, null) }
 if (seen != null) seen.trace = out.trace
 return out.value as String
 } finally { w.remove('hypothetical') }
@@ -3813,7 +3818,27 @@ Long last = null
 if (node.attribute != null) {
 Map cur = coreRead(w, dev, node.attribute)
 if (!node.containsKey('value') || cur?.value?.toString() == node.value?.toString()) last = cur?.ts as Long
-else last = ((Map) (w.lastSeen ?: [:])).get("${dev}|${node.attribute}|${node.value}".toString()) as Long
+else {
+String key = "${dev}|${node.attribute}|${node.value}".toString()
+Long kept = ((Map) (w.lastSeen ?: [:])).get(key) as Long
+long need = node.seconds instanceof Number ? (node.seconds as long) * 1000L : -1L
+if (kept != null && kept >= 0L) last = kept
+else if (kept != null && need >= 0L && coreNow(w) - (-kept) >= need) last = (-kept) - 1L
+Closure history = corePort(w, 'lastEvent')
+Set missed = (Set) (w.lastSeenMissed instanceof Set ? w.lastSeenMissed : [] as Set)
+if (last == null && history != null && need >= 0L && !missed.contains(key)) {
+long since = coreNow(w) - need - 60000L
+Object got = history(dev, node.attribute, node.value, since)
+if (got instanceof Number) {
+long g = got as long
+last = g > 0L ? g : since - 1L
+Map seen = new LinkedHashMap((Map) (w.lastSeen ?: [:])); seen.put(key, g > 0L ? g : -since); w.lastSeen = seen
+} else {
+missed << key
+w.lastSeenMissed = missed
+}
+}
+}
 } else {
 ((Collection) (((Map) ((Map) (coreInv(w).devices ?: [:])).get(dev))?.attributes ?: [])).each { Object a ->
 Long t = coreRead(w, dev, a)?.ts as Long
@@ -3843,7 +3868,7 @@ if (doc.conditions == null) return LOGIC_TRUE
 if (cause?.kind == 'manual') { coreLog(w, 'gate', [rule: rec.id, value: LOGIC_TRUE, why: 'runNow']); return LOGIC_TRUE }
 boolean regexRefused = false
 Map out = logicEvaluate((Map) doc.conditions) { Map node, String path ->
-List seen = coreLeaf(w, doc, node, needFresh, cause)
+List seen = coreLeafAsked(w, doc, node, needFresh, cause)
 Object evidence = seen.size() > 1 ? seen[1] : null
 if ((evidence instanceof String && ((String) evidence).startsWith('the regex input is ')) ||
 (evidence instanceof List && ((List) evidence).any { it instanceof String && ((String) it).startsWith('the regex input is ') })) regexRefused = true
@@ -3915,6 +3940,13 @@ case 'atLeast': return a >= b ? LOGIC_TRUE : LOGIC_FALSE
 case 'atMost': return a <= b ? LOGIC_TRUE : LOGIC_FALSE
 }
 return LOGIC_UNKNOWN
+}
+List coreLeafAsked(Map w, Map doc, Map node, boolean needFresh = false, Map cause = null, Map run = null) {
+if (w.whatIfChecks instanceof Map) {
+Object forced = ((Map) w.whatIfChecks).get(jsonCanonicalise(node))
+if (forced != null) return [forced as String, 'what if']
+}
+return coreLeaf(w, doc, node, needFresh, cause, run)
 }
 List coreLeaf(Map w, Map doc, Map node, boolean needFresh = false, Map cause = null, Map run = null) {
 String type = node.type as String
@@ -4068,6 +4100,7 @@ void coreStartRun(Map w, Map rec, Map cause, int depth) {
 w.nextRun = w.nextRun + 1
 String rid = "run${w.nextRun}".toString()
 Map doc = rec.doc
+List reqTrace = cause.remove('requiredTrace')
 cause.started = true
 Map run = [id: rid, rule: rec.id, epoch: rec.epoch, status: 'running', cause: cause,
 frames: [[list: (doc.actions ?: []), index: 0]], wait: null,
@@ -4077,6 +4110,7 @@ w.runs.put(rid, run)
 ((Set) rec.running).add(rid)
 if (rec.inheritHolds) { run.holds = rec.inheritHolds; run.heldFrom = rec.inheritFrom ?: []; rec.remove('inheritHolds'); rec.remove('inheritFrom') }
 coreLog(w, 'runStarted', [run: rid, rule: rec.id, epoch: rec.epoch, cause: cause.kind])
+if (reqTrace != null) coreLog(w, 'decision', [run: rid, path: 'requiredExpression', value: LOGIC_TRUE, trace: reqTrace])
 if (cause.containsKey('input')) {
 Closure writeVariable = corePort(w, 'writeVariable')
 writeVariable(coreVarId(rec.id, RULE_INPUT_ID), [value: cause.input, writtenBy: rid, at: coreNow(w)])
@@ -4145,7 +4179,13 @@ if (vals.switch == 'off') CAPTURE_OFF_DROPS.each { vals.remove(it) }
 kept.put(dev, vals)
 }
 rec.captured = kept
-coreLog(w, 'captured', [run: run.id, devices: ((List) a.refs).size(), path: path])
+List vals = []
+((List) a.refs).each { Object k ->
+String dev = coreRefId(doc, k)
+Object kv = dev != null ? kept.get(dev) : null
+if (kv instanceof Map) ((Map) kv).each { Object at, Object v -> vals << "${dev} ${at}=${v}".toString() }
+}
+coreLog(w, 'captured', [run: run.id, devices: ((List) a.refs).size(), path: path, values: vals])
 return
 }
 if (type == 'restore') {
@@ -4383,7 +4423,7 @@ branches << [condition: b.condition, then: b.then, path: "${path}.elseIf.${i}.th
 }
 for (Object bo : branches) {
 Map b = bo
-Map out = logicEvaluate((Map) b.condition) { Map node, String p -> coreLeaf(w, doc, node, run.recovering == true, run.cause, run) }
+Map out = logicEvaluate((Map) b.condition) { Map node, String p -> coreLeafAsked(w, doc, node, run.recovering == true, run.cause, run) }
 coreLog(w, 'decision', [run: run.id, path: path, value: out.value, trace: out.trace])
 if (out.value == LOGIC_TRUE) {
 ((List) run.frames) << [list: (b.then ?: []), index: 0, path: b.path]
@@ -5479,7 +5519,7 @@ if (v != LOGIC_TRUE) ((Map) rec.durations).remove("fired:${ti}".toString())
 }
 boolean coreDurationCondition(Map w, Map doc, Map trig) {
 if (!(trig.condition instanceof Map) || !coreConditionHeard(doc, trig.condition)) return true
-return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeaf(w, doc, node, false) }.value == LOGIC_TRUE
+return logicEvaluate((Map) trig.condition) { Map node, String p -> coreLeafAsked(w, doc, node, false) }.value == LOGIC_TRUE
 }
 boolean coreConditionHeard(Map doc, Map node) {
 if (node == null) return true
@@ -6445,10 +6485,10 @@ partial: ['confirmation uses a scripted acknowledgement model, not independent p
 'command targets come from a fixed table, not a reviewed device-aware model',
 'rule documents carry no write priority; undeclared writes are priority 0',
 'persistence, watchdog and missed-callback recovery are not simulated']],
-assumptions: ['the command model describes how these devices acknowledge',
-'events arrive in the order they were injected',
-'sun times are exactly as supplied',
-'no controller other than the ones injected acts on these devices'] + simHubPowerWords(sim),
+assumptions: ['devices are assumed to do what they are told',
+'events are taken in the order shown',
+'sunrise and sunset are taken as given',
+'nothing else changes these devices meanwhile'] + simHubPowerWords(sim),
 simulatedTo: sim.clock,
 ]
 }
@@ -6656,6 +6696,132 @@ seeded: starts.collect { Map x -> [device: x.device, attribute: x.attribute, val
 message: msg + startText]
 if (idle) result.reason = 'nothingRan'
 return result
+}
+@Field static final Map SIM_FIRST_VALUE = [switch: 'on', contact: 'open', motion: 'active', presence: 'present', lock: 'unlocked',
+door: 'open', water: 'wet', valve: 'open', acceleration: 'active', smoke: 'detected']
+Object simOppositeValue(Object v) {
+Map opposite = [on: 'off', off: 'on', active: 'inactive', inactive: 'active', open: 'closed',
+closed: 'open', locked: 'unlocked', unlocked: 'locked', present: 'not present',
+'not present': 'present', wet: 'dry', dry: 'wet', detected: 'clear', clear: 'detected']
+return opposite.containsKey(v) ? opposite.get(v) : "not ${v}".toString()
+}
+List simComparisonPair(String op, Object v) {
+if (v instanceof Map) return null
+if (op == 'is') return [simOppositeValue(v), v]
+if (op == 'isNot') return [v, simOppositeValue(v)]
+if (op in ['between', 'notBetween']) {
+BigDecimal lo = new BigDecimal(((List) v)[0].toString()), hi = new BigDecimal(((List) v)[1].toString())
+return op == 'between' ? [lo - 1, lo] : [lo, hi + 1]
+}
+BigDecimal n = new BigDecimal(v.toString())
+return op in ['above', 'atLeast'] ? [n - 1, n + 1] : [n + 1, n - 1]
+}
+Map simTriggerFiring(Map sim, Map doc, Map t) {
+String kind = t.kind as String
+Object key = t.ref ?: (t.refs instanceof List && !((List) t.refs).isEmpty() ? ((List) t.refs)[0] : null)
+String dev = key != null ? coreRefId(doc, key) : null
+if (kind in ['deviceAttribute', 'threshold', 'button', 'hubVariable', 'rulePaused'] && dev == null) {
+return [why: 'the trigger names nothing the rule refers to']
+}
+switch (kind) {
+case 'deviceAttribute':
+Object want = t.value
+if (!t.containsKey('value') && t.op == null) {
+want = ((Map) ((Map) ((Map) sim.state).get(dev) ?: [:]).get(t.attribute))?.value
+if (want == null) want = SIM_FIRST_VALUE.get(t.attribute as String) ?: 'changed'
+}
+Object start = simOppositeValue(want)
+if (t.op != null) {
+List pair = simComparisonPair(t.op as String, t.value)
+if (pair == null) return [why: 'a comparison with another reading is not simulated automatically']
+start = pair[0]; want = pair[1]
+}
+Map ev = [kind: 'attribute', device: dev, attribute: t.attribute, value: want]
+if (t.eventType != null) ev.eventType = t.eventType
+return [seeds: [[dev, t.attribute, start]], event: ev, said: "${t.attribute} was assumed to go from ${start} to ${want}".toString()]
+case 'threshold':
+BigDecimal v = new BigDecimal(t.value.toString())
+boolean up = !(t.op == 'below' || t.op == 'atMost')
+return [seeds: [[dev, t.attribute, up ? v - 1 : v + 1]], event: [kind: 'attribute', device: dev, attribute: t.attribute, value: up ? v + 1 : v - 1],
+said: 'the value was assumed to start on the other side of the threshold']
+case 'button':
+return [seeds: [], event: [kind: 'button', device: dev, number: t.number ?: 1, action: t.action ?: 'pushed']]
+case 'mode':
+String to = t.to ? ((List) t.to)[0] as String : 'changed'
+return [seeds: [], mode: '(before)', event: [kind: 'mode', value: to], said: "the mode was assumed to change to ${to}".toString()]
+case 'hsmStatus':
+case 'hsmAlert':
+case 'locationEvent':
+List vals = (kind == 'hsmStatus' ? t.to : kind == 'hsmAlert' ? t.alerts : t.events)
+String attr = kind == 'locationEvent' ? (vals ? vals[0] : 'systemStart') as String : kind
+Object lv = kind == 'locationEvent' ? 'true' : (vals ? vals[0] : kind == 'hsmStatus' ? 'armedAway' : 'intrusion')
+return [seeds: [[LOCATION_DEVICE, attr, simOppositeValue(lv)]], event: [kind: 'attribute', device: LOCATION_DEVICE, attribute: attr, value: lv],
+said: "the hub was assumed to report ${attr} ${lv}".toString()]
+case 'hubVariable':
+Object hvNow = ((Map) ((Map) sim.variables).get(dev))?.value
+Object to = hvNow != null ? hvNow : 'changed'
+String vid = coreVarId(doc.id, dev)
+return [seeds: [[vid, CORE_VARIABLE_ATTRIBUTE, simOppositeValue(to)]], event: [kind: 'attribute', device: vid, attribute: CORE_VARIABLE_ATTRIBUTE, value: to],
+said: "${(((Map) ((Map) (doc.refs ?: [:])).get(key))?.name ?: dev)} was assumed to change to ${to}".toString()]
+case 'rulePaused':
+boolean paused = t.value != false
+return [seeds: [[RULE_STATE_PREFIX + dev, RULE_PAUSED_ATTRIBUTE, !paused]], event: [kind: 'attribute', device: RULE_STATE_PREFIX + dev, attribute: RULE_PAUSED_ATTRIBUTE, value: paused],
+said: "that rule was assumed to be ${paused ? 'paused' : 'resumed'}".toString()]
+}
+return [why: "a ${kind} trigger is not an event a scenario can send".toString()]
+}
+Map simConditionFirings(Map doc, Map node) {
+if (node == null) return [why: 'there is no condition']
+if (node.type == 'all') {
+List out = []
+for (Object c : (node.of ?: [])) {
+Map f = simConditionFirings(doc, c)
+if (f.why) return f
+out.addAll((List) f.firings)
+}
+return [firings: out]
+}
+if (node.type == 'any') {
+Map first = null
+for (Object c : (node.of ?: [])) {
+Map f = simConditionFirings(doc, c)
+if (!f.why) return f
+if (first == null) first = f
+}
+return first ?: [why: 'an empty "any"']
+}
+if (node.type == 'deviceAttribute') {
+if (node.freshSeconds != null) return [why: 'it needs repeated fresh reports, which are not synthesised']
+List pair = simComparisonPair((node.op ?: 'is') as String, node.value)
+if (pair == null) return [why: 'a comparison with another reading cannot be made true automatically']
+List keys = node.ref != null ? [node.ref] : (node.refs instanceof List ? node.refs : [])
+List out = keys.collect { Object k ->
+String dev = coreRefId(doc, k)
+dev == null ? null : [seeds: [[dev, node.attribute, pair[0]]], event: [kind: 'attribute', device: dev, attribute: node.attribute, value: pair[1]]]
+}.findAll { it != null }
+if (out.isEmpty()) return [why: 'the condition names no device the rule refers to']
+return [firings: node.match == 'all' ? out : [out[0]]]
+}
+return [why: "a ${node.type} condition cannot be made true by an event".toString()]
+}
+Map simWaitFirings(Map sim, Map doc, Map a) {
+if (a?.waitKind == 'until') return simConditionFirings(doc, a.predicate)
+if (a?.waitKind == 'forEvents') {
+for (Object o : (a.events ?: [])) {
+Map ev = o
+if (ev.disabled == true || ev.kind == 'schedule') continue
+if (ev.kind == 'duration') return simConditionFirings(doc, ev.predicate)
+Map f = simTriggerFiring(sim, doc, ev)
+if (!f.why) return [firings: [f]]
+}
+return [why: 'none of its events can be sent']
+}
+return [why: 'it is not a wait for something to happen']
+}
+void simFire(Map sim, Map f, long now) {
+((List) (f.seeds ?: [])).each { Object o -> List x = o; simSeed(sim, x[0] as String, x[1] as String, x[2], now - 1000L) }
+if (f.mode != null) sim.mode = f.mode
+simInject(sim, new LinkedHashMap((Map) f.event) + [ts: now])
 }
 @Field static final List RENDER_COLOURS = [['red', 0], ['orange', 8], ['yellow', 17], ['green', 33],
 ['cyan', 50], ['blue', 67], ['purple', 75], ['pink', 92]]
@@ -7174,6 +7340,8 @@ List cs = ((List) (c.of ?: [])).collect { renderCondition(doc, it) }
 return "(${rCountLead(c)}: ${cs.join('; ')})".toString()
 case 'timeSince':
 boolean below = (c.op == 'below') != neg
+String did = rSinceVerb(doc, c)
+if (did != null) return "${did} ${below ? 'less than' : 'more than'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 return "${rSinceWhat(doc, c)} ${below ? 'less than' : 'at least'} ${rSeconds(c.seconds)} ago${rNowBracket(doc, c)}".toString()
 case 'dayOfWeek':
 return "it is ${neg ? 'not ' : ''}${rList(((List) (c.days ?: [])).collect { RENDER_DAYS[it] ?: it }, 'or')}${rNowBracket(doc, c)}".toString()
@@ -7211,6 +7379,14 @@ List started = ((List) (c.triggers ?: [])).collect { rStartedBy(doc, it) }
 return "${neg ? 'not ' : ''}started by ${started.join(' or ')}".toString()
 }
 return neg ? null : "[unrecognised condition ${c.type}]".toString()
+}
+@Field static final Map RENDER_SINCE_VERBS = [
+contact : [open: 'opened', closed: 'closed'], door: [open: 'opened', closed: 'closed'], valve: [open: 'opened', closed: 'closed'],
+windowShade: [open: 'opened', closed: 'closed'], switch: [on: 'turned on', off: 'turned off'], lock: [locked: 'locked', unlocked: 'unlocked'],
+presence: [present: 'arrived', 'not present': 'left'], motion: [active: 'detected motion', inactive: 'stopped detecting motion']]
+String rSinceVerb(Map doc, Map c) {
+Object v = c.containsKey('value') ? ((Map) (RENDER_SINCE_VERBS[c.attribute as String] ?: [:])).get(c.value as String) : null
+return v == null ? null : "${rName(doc, c.ref)} ${v}".toString()
 }
 String rSinceWhat(Map doc, Map c) {
 String who = rName(doc, c.ref)
@@ -8177,23 +8353,6 @@ total += a.repeatKind == 'every' && a.times instanceof Number ? pass * (a.times 
 }
 return total
 }
-List pComparisonPair(String op, Object v) {
-if (v instanceof Map) return null
-if (op == 'is') return [pOppositeValue(v), v]
-if (op == 'isNot') return [v, pOppositeValue(v)]
-if (op in ['between', 'notBetween']) {
-BigDecimal lo = new BigDecimal(((List) v)[0].toString()), hi = new BigDecimal(((List) v)[1].toString())
-return op == 'between' ? [lo - 1, lo] : [lo, hi + 1]
-}
-BigDecimal n = new BigDecimal(v.toString())
-return op in ['above', 'atLeast'] ? [n - 1, n + 1] : [n + 1, n - 1]
-}
-Object pOppositeValue(Object v) {
-Map opposite = [on: 'off', off: 'on', active: 'inactive', inactive: 'active', open: 'closed',
-closed: 'open', locked: 'unlocked', unlocked: 'locked', present: 'not present',
-'not present': 'present', wet: 'dry', dry: 'wet', detected: 'clear', clear: 'detected']
-return opposite.containsKey(v) ? opposite.get(v) : "not ${v}".toString()
-}
 List pSeedFromInventory(Map sim, Map inv) {
 List gaps = []
 if (inv.currentMode) sim.mode = inv.currentMode as String
@@ -8209,23 +8368,17 @@ return
 simSeed(sim, dev.id as String, k as String, st.value, st.ts as long)
 }
 }
+((Map) (inv.variables ?: [:])).each { k, v ->
+if (!(v instanceof Map)) return
+if (((Map) v).value != null) ((Map) sim.variables).put(k as String, [value: ((Map) v).value])
+else gaps << "${((Map) v).name ?: k} has no value on the hub, so it was treated as unknown".toString()
+}
+if (inv.whatIfVariables instanceof Map) {
+((Map) inv.whatIfVariables).each { k, v -> ((Map) sim.variables).put(k as String, [value: v, writtenBy: 'whatIf']) }
+}
+if (inv.lastSeen instanceof Map) sim.lastSeen = new LinkedHashMap((Map) inv.lastSeen)
+if (inv.whatIfChecks instanceof Map) sim.whatIfChecks = inv.whatIfChecks
 return gaps
-}
-List pRefDevices(Map doc, Map node) {
-List keys = []
-if (node.ref) keys << node.ref
-if (node.refs instanceof List) keys.addAll((List) node.refs)
-return keys.collect { ((Map) ((Map) (doc.refs ?: [:])).get(it))?.id as String }
-}
-String pUnforceable(Map node) {
-if (node == null) return 'there is no predicate'
-if (node.type == 'all') return ((List) (node.of ?: [])).collect { pUnforceable((Map) it) }.find { it != null }
-if (node.type == 'deviceAttribute') {
-if ((node.op ?: 'is') != 'is') return "the ${node.attribute} comparison ${node.op} cannot be forced automatically".toString()
-if (node.freshSeconds != null) return 'it needs repeated fresh reports, which are not synthesised'
-return null
-}
-return "a ${node.type} predicate cannot be forced automatically".toString()
 }
 List proposeScenarios(Map doc, Map inv, long now, String zone, Map sun = [:]) {
 List out = []
@@ -8246,7 +8399,9 @@ why: "this scenario could not be simulated: ${said}${at ? ' (at ' + at + ')' : '
 }
 return out
 }
-@Field static final List PROPOSE_SCENARIO_UNFORCED = ['rulePaused', 'hubVariable', 'ruleInvocation', 'endpoint']
+@Field static final List PROPOSE_SCENARIO_UNFORCED = ['rulePaused', 'ruleInvocation', 'endpoint']
+@Field static final List PROPOSE_EFFECTS = ['modeSet', 'variableWritten', 'ruleBooleanSet', 'ruleControlled', 'rmRuleAction', 'hubPowerSent',
+'invoked', 'captured', 'restored', 'netSent', 'fileWritten']
 String pLastPath(Map sim) {
 List trace = (sim?.trace instanceof List ? sim.trace : [])
 for (int i = trace.size() - 1; i >= 0; i--) {
@@ -8279,59 +8434,22 @@ if (proposeHasUnboundedWait((List) doc.actions)) {
 assumptions << 'a wait with no timeout was followed for one hour only'
 }
 long span = actions + 60000L
+sim.triggersMatched = []
+boolean sent = false
+String heldWhy = null
 switch (t.kind) {
-case 'deviceAttribute':
-Object want = t.containsKey('value') ? t.value : 'changed'
-Object start = pOppositeValue(want)
-if (t.op != null) {
-List pair = pComparisonPair(t.op as String, t.value)
-if (pair == null) {
-return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
-why: 'a comparison with another reading is not simulated automatically']
-}
-start = pair[0]; want = pair[1]
-simSeed(sim, dev, t.attribute as String, start, now - 1000L)
-assumptions << "${t.attribute} was assumed to go from ${start} to ${want}".toString()
-} else if (!((Map) (sim.state.get(dev) ?: [:])).containsKey(t.attribute)) {
-simSeed(sim, dev, t.attribute as String, start, now - 1000L)
-assumptions << "${t.attribute} was assumed to start as ${start}".toString()
-}
-simInject(sim, [kind: 'attribute', device: dev, attribute: t.attribute, value: want, ts: now])
-break
-case 'threshold':
-BigDecimal v = new BigDecimal(t.value.toString())
-boolean up = !(t.op == 'below' || t.op == 'atMost')
-simSeed(sim, dev, t.attribute as String, up ? v - 1 : v + 1, now - 1000L)
-simInject(sim, [kind: 'attribute', device: dev, attribute: t.attribute, value: up ? v + 1 : v - 1, ts: now])
-assumptions << 'the value was assumed to start on the other side of the threshold'
-break
-case 'button':
-simInject(sim, [kind: 'button', device: dev, number: t.number, action: t.action ?: 'pushed', ts: now])
-break
-case 'mode':
-String target = t.to ? ((List) t.to)[0] as String : 'changed'
-sim.mode = 'before'
-simInject(sim, [kind: 'mode', value: target, ts: now])
-assumptions << "the mode was assumed to change to ${target}".toString()
-break
-case 'hsmStatus':
-case 'hsmAlert':
-case 'locationEvent':
-List vals = (t.kind == 'hsmStatus' ? t.to : t.kind == 'hsmAlert' ? t.alerts : t.events)
-String attr = t.kind == 'locationEvent' ? (vals ? vals[0] : 'systemStart') as String : t.kind as String
-Object lv = t.kind == 'locationEvent' ? 'true' : (vals ? vals[0] : t.kind == 'hsmStatus' ? 'armedAway' : 'intrusion')
-simInject(sim, [kind: 'attribute', device: LOCATION_DEVICE, attribute: attr, value: lv, ts: now])
-assumptions << "the hub was assumed to report ${attr} ${lv}".toString()
-break
 case 'duration':
-String why = pUnforceable((Map) t.predicate)
-if (why != null) {
+Map stays = simConditionFirings(doc, t.predicate)
+if (stays.why) {
 return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
-why: "the held condition was not simulated: ${why}".toString()]
+why: "the held condition was not simulated: ${stays.why}".toString()]
 }
 assumptions << 'the held condition was assumed to become true now and stay true'
-pForcePredicate(sim, doc, t.predicate, now)
+((List) stays.firings).each { Object f -> simFire(sim, f, now) }
 span += ((t.seconds as long) * 1000L)
+if (!((List) sim.trace).any { Object o -> o instanceof Map && ((Map) o).what == 'durationArmed' && (((Map) o).trigger as int) == ti }) {
+heldWhy = pHeldNotStartedWhy(sim, doc, t)
+}
 break
 case 'schedule':
 case 'periodic':
@@ -8352,20 +8470,56 @@ if (t.kind in PROPOSE_SCENARIO_UNFORCED) {
 return [trigger: ti, description: description, outcome: 'skipped', admitted: false,
 why: "a ${t.kind} trigger is not simulated automatically".toString()]
 }
-return [trigger: ti, description: description, outcome: 'skipped', admitted: false, error: "no scenario for a ${t.kind} trigger".toString(),
-why: "this scenario could not be simulated: HAI has no scenario for a ${t.kind} trigger".toString()]
+Map fire = simTriggerFiring(sim, doc, t)
+if (fire.why) {
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false, error: fire.why,
+why: "this scenario could not be simulated: ${fire.why}".toString()]
 }
-simAdvance(sim, Math.min(span, PROPOSE_MAX_SIM_MS))
+if (fire.said) assumptions << fire.said
+simFire(sim, fire, now)
+sent = true
+}
+long total = Math.min(span, PROPOSE_MAX_SIM_MS), done = 0L
+Set waitsLetHappen = [] as Set
+List waitGaps = []
+while (done < total && !sim.halted) {
+long step = Math.min(30000L, total - done)
+simAdvance(sim, step)
+done += step
+((Map) sim.runs).values().each { Object ro ->
+Map r = ro
+Map wt = r.status == 'waiting' && r.wait instanceof Map ? r.wait : null
+if (wt == null || !(wt.kind in ['until', 'forEvents']) || (sim.clock as long) - (wt.since as long) < 60000L) return
+String key = "${r.id}|${wt.token}".toString()
+if (waitsLetHappen.contains(key)) return
+waitsLetHappen << key
+Map ends = simWaitFirings(sim, doc, wt.action)
+if (ends.why) { waitGaps << "a wait was not ended, so the steps after it are not shown: ${ends.why}".toString(); return }
+((List) ends.firings).each { Object f -> simFire(sim, f, sim.clock as long) }
+if (r.status == 'waiting' && ((Map) r.wait)?.token == wt.token) {
+waitGaps << 'a wait did not end on the event built for it, so the steps after it are not shown'
+return
+}
+String said = 'each wait was assumed to end a minute in, as it asks'
+if (!assumptions.contains(said)) assumptions << said
+}
+}
 Map report = simReport(sim)
 List gateValues = sim.trace.findAll { it.what == 'gate' }.collect { it.value }
 boolean admitted = !sim.runs.isEmpty()
+if (sent && !((List) sim.triggersMatched).contains("${doc.id}|${ti}".toString())) {
+return [trigger: ti, description: description, outcome: 'skipped', admitted: false, error: 'not matched',
+why: 'this scenario could not be simulated: the engine did not take the event built for this trigger']
+}
 String gateNote = null
 if (gateValues.contains('unknown')) {
 gateNote = 'the conditions could not be checked from what the hub reports, so the rule would do nothing'
 } else if (gateValues.contains('false')) {
-gateNote = 'the conditions are not met right now, so the rule would do nothing at this moment'
+String onlyIf = null
+try { onlyIf = doc.conditions instanceof Map ? renderCondition(doc, doc.conditions) : null } catch (Exception e) { onlyIf = null }
+gateNote = onlyIf ? "Only if false: ${onlyIf}, so the rule would do nothing".toString() : 'the conditions are not met right now, so the rule would do nothing at this moment'
 }
-List gaps = seedGaps + report.coverage.gaps
+List gaps = seedGaps + report.coverage.gaps + waitGaps.unique()
 String runaway = simRunawayText(sim)
 if (runaway) gaps = gaps + [runaway]
 String outcome = gaps.isEmpty() ? 'simulated' : 'incomplete'
@@ -8385,6 +8539,12 @@ status: c.status, code: c.code, approval: c.approval]
 if (c.args) row.args = c.args
 row
 },
+effects : ((List) sim.trace).findAll { Object o -> o instanceof Map && ((Map) o).what in PROPOSE_EFFECTS }.collect { Object o ->
+Map e = o
+Map row = [at: (e.at as long) - now, what: e.what]
+e.each { k, v -> if (!(k in ['at', 'what', 'run', 'path'])) row.put(k, v) }
+row
+},
 gate : gateValues,
 errors : sim.runs.values().collectMany { simRunFaults((Map) it) }.collect { it.code },
 failures : sim.runs.values().collectMany { simRunFaults((Map) it) }.collect { Map e -> [code: e.code, message: e.message] },
@@ -8395,9 +8555,37 @@ partial : report.coverage.partial,
 List carried = sim.runs.values().collectMany { simRunCarriedOn((Map) it) }.collect { Map e -> [code: e.code, message: e.message] }
 if (carried) s.carriedOn = carried
 if (gateNote) s.gateNote = gateNote
-if (!admitted && !gateNote) s.why = 'the trigger did not start a run under these inputs'
+if (!admitted && !gateNote) s.why = heldWhy ?: pNotStartedWhy(sim, doc, t) ?: 'the trigger did not start a run under these inputs'
 if (runaway) s.why = runaway
 return s
+}
+String pHeldNotStartedWhy(Map sim, Map doc, Map t) {
+Map rec = ((Map) sim.rules).get(doc.id)
+Closure said = { String which, String value, Map expr ->
+String words = null
+try { words = renderCondition(doc, expr) } catch (Exception e) { words = null }
+String state = value == LOGIC_UNKNOWN ? 'could not be checked' : 'false'
+words ? "${which} ${state}: ${words}".toString() : "${which} ${state}".toString()
+}
+if (rec != null && doc.requiredExpression instanceof Map) {
+String req = coreRequired(sim, rec, null) as String
+if (req != LOGIC_TRUE) return said('Prerequisite', req, doc.requiredExpression)
+}
+if (t.condition instanceof Map && !coreDurationCondition(sim, doc, t)) return said("The trigger's own condition", LOGIC_FALSE, t.condition)
+return 'the held condition did not start its count'
+}
+String pNotStartedWhy(Map sim, Map doc, Map t) {
+Map na = ((List) sim.trace).reverse().find { Object o -> o instanceof Map && ((Map) o).what == 'notAdmitted' }
+if (na == null) return null
+if (na.why in ['paused', 'disabled']) return "the rule is ${na.why}".toString()
+if (!(na.why in ['requiredExpression', 'triggerCondition'])) return null
+boolean req = na.why == 'requiredExpression'
+Map expr = (req ? doc.requiredExpression : t.condition)
+String words = null
+try { words = expr == null ? null : renderCondition(doc, expr) } catch (Exception e) { words = null }
+String which = req ? 'Prerequisite' : "The trigger's own condition"
+String state = na.value == LOGIC_UNKNOWN ? 'could not be checked' : 'false'
+return words ? "${which} ${state}: ${words}".toString() : "${which} ${state}".toString()
 }
 Object pLongestDelay(Map a) {
 if (a.seconds instanceof Map) return a.seconds
@@ -8422,16 +8610,6 @@ return proposeHasUnboundedWait((List) a.otherwise) ||
 return false
 }
 }
-void pForcePredicate(Map sim, Map doc, Map node, long now) {
-if (node == null) return
-if (node.of instanceof List) { ((List) node.of).each { pForcePredicate(sim, doc, it, now) }; return }
-if (node.type == 'deviceAttribute' && (node.op ?: 'is') == 'is') {
-pRefDevices(doc, node).each { String dev ->
-simSeed(sim, dev, node.attribute as String, pOppositeValue(node.value), now - 2000L)
-simInject(sim, [kind: 'attribute', device: dev, attribute: node.attribute, value: node.value, ts: now])
-}
-}
-}
 List proposeRetriggerFindings(Map doc, Map inv, long now, String zone, Map sun = [:]) {
 List trigs = (doc.triggers instanceof List ? doc.triggers : [])
 int ti = trigs.findIndexOf { Object o -> o instanceof Map && ((Map) o).disabled != true && ((Map) o).kind in ['deviceAttribute', 'button'] }
@@ -8443,7 +8621,7 @@ if (dev == null) return []
 List pair = null
 if (t.kind == 'deviceAttribute') {
 if (!(t.attribute instanceof String)) return []
-pair = t.op != null ? pComparisonPair(t.op as String, t.value) : [pOppositeValue(t.containsKey('value') ? t.value : 'changed'), t.containsKey('value') ? t.value : 'changed']
+pair = t.op != null ? simComparisonPair(t.op as String, t.value) : [simOppositeValue(t.containsKey('value') ? t.value : 'changed'), t.containsKey('value') ? t.value : 'changed']
 if (pair == null) return []
 }
 long wallStart = new Date().getTime()
@@ -9831,6 +10009,10 @@ if (read.error) return read.error
 Object ruleIn = ((Map) read.value).rule
 if (!(ruleIn instanceof Map)) return edError(400, 'RULE_MISSING', 'Send the rule as {"rule": {...}}.')
 Map rule = ruleIn
+Map whatIf = null
+if (((Map) read.value).containsKey('whatIf')) {
+try { whatIf = editorWhatIf(rule, inv, opts, ((Map) read.value).whatIf) } catch (Exception e) { whatIf = null }
+}
 Map timing = opts?.editorTiming instanceof Map ? opts.editorTiming : null
 long phaseStarted = timing == null ? 0L : now()
 Map v = validateRule(rule, inv)
@@ -9840,11 +10022,12 @@ String renderProblem = null
 try { rendering = renderRule(rule) }
 catch (Exception e) { renderProblem = 'The hub could not read the whole rule back yet; finish the highlighted blocks.' }
 if (timing != null) { timing.renderMs = now() - phaseStarted; phaseStarted = now() }
-Map sentences = editorSentences(renderWithNow(rule, inv, opts))
+Map sentences = whatIf != null ? null : editorSentences(renderWithNow(rule, inv, opts))
 if (timing != null) { timing.sentencesMs = now() - phaseStarted; phaseStarted = now() }
 String ruleHash = null
 try { ruleHash = jsonHash(rule, SCHEMA_DEFAULTS) } catch (Exception e) { ruleHash = null }
 if (timing != null) { timing.hashMs = now() - phaseStarted; phaseStarted = now() }
+if (whatIf != null) return editorWhatIfCheck(rule, v, rendering, renderProblem, ruleHash, whatIf)
 List findings = ((List) v.findings).findAll { it.audience != 'internal' }
 List simulation = []
 Map coverage = null
@@ -9894,6 +10077,241 @@ ruleHash : ruleHash,
 try { body.truth = editorTruth(rule, inv, opts) } catch (Exception e) { body.truth = null }
 try { body.values = editorValues(inv) } catch (Exception e) { body.values = null }
 return [status: 200, body: body, rule: rule, receiptable: status != 'blocked' && blockers.isEmpty() && vActivatable(v)]
+}
+@Field static final int EDITOR_WHATIF_MAX_VALUES = 64
+@Field static final int EDITOR_WHATIF_MAX_TEXT = 256
+@Field static final long EDITOR_WHATIF_MAX_SPAN_MS = 400L * 86400000L
+Map editorWhatIfReads(Map rule) {
+Map refs = rule.refs instanceof Map ? rule.refs : [:]
+Set devices = [] as Set
+Map variables = [:]
+boolean mode = false
+Closure seen
+seen = { Object n, boolean top ->
+if (n instanceof List) { ((List) n).each { seen(it, false) }; return }
+if (!(n instanceof Map)) return
+Map m = n
+if (m.type in ['mode', 'byMode'] || m.kind == 'mode') mode = true
+List keys = []
+if (m.ref instanceof String) keys << m.ref
+if (m.refs instanceof List) keys.addAll(((List) m.refs).findAll { it instanceof String })
+keys.each { Object k ->
+Object r = refs.get(k)
+if (!(r instanceof Map)) return
+Map ref = r
+if (ref.kind == 'mode') mode = true
+if (ref.kind == 'device' && ref.id != null && m.attribute instanceof String && !(m.type in ['timeSince', 'command'])) devices << "${ref.id}|${m.attribute}".toString()
+if (ref.kind == 'variable' && ref.id instanceof String) variables.put(ref.id, ref)
+}
+m.each { Object k, Object x -> if (!(top && k == 'refs')) seen(x, false) }
+}
+seen(rule, true)
+return [devices: devices, variables: variables, mode: mode]
+}
+Map editorWhatIfCheckAt(Map rule, String path) {
+if (path.length() > 200 || !(path ==~ /(requiredExpression|conditions|triggers\.\d+\.condition|(actions|onFailure|onCancel)(\.\d+\.(then|otherwise|steps|actions|elseIf\.\d+\.then|cases\.\d+\.then))*\.\d+\.(condition|elseIf\.\d+\.condition))(\.of(\.\d+)?)*/)) return null
+Object n = rule
+for (String part : path.tokenize('.')) {
+if (n instanceof List && part.isInteger()) { int i = part as int; n = i < ((List) n).size() ? ((List) n).get(i) : null }
+else if (n instanceof Map) n = ((Map) n).get(part)
+else return null
+}
+if (!(n instanceof Map)) return null
+Map node = n
+if (node.type in ['all', 'any', 'xor', 'count', 'not', 'triggeredBy', 'waitOutcome'] || node.type == null) return null
+if (path ==~ /(actions|onFailure|onCancel).*\.\d+\.condition(\.of(\.\d+)?)*/) {
+String stepPath = path.replaceFirst(/(\.elseIf\.\d+)?\.condition(\.of(\.\d+)?)*$/, '')
+Object step = rule
+for (String part : stepPath.tokenize('.')) step = step instanceof List ? ((List) step).get(part as int) : ((Map) step).get(part)
+if (!(step instanceof Map) || ((Map) step).type != 'if') return null
+}
+return node
+}
+Long editorWhatIfTime(Object raw, long now, String zone) {
+if (!(raw instanceof String) || ((String) raw).length() > 32) return null
+String s = ((String) raw).trim()
+try {
+ZoneId z = ZoneId.of(zone)
+java.time.LocalDate day
+String clock
+if (s ==~ /\d{1,2}:\d{2}/) {
+day = Instant.ofEpochMilli(now).atZone(z).toLocalDate()
+clock = s
+} else if (s ==~ /\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}/) {
+day = java.time.LocalDate.parse(s.substring(0, 10))
+clock = s.substring(11)
+} else {
+return null
+}
+List hm = clock.tokenize(':')
+java.time.LocalTime t = java.time.LocalTime.of(hm[0] as int, hm[1] as int)
+long at = java.time.ZonedDateTime.of(day, t, z).toInstant().toEpochMilli()
+return Math.abs(at - now) > EDITOR_WHATIF_MAX_SPAN_MS ? null : at
+} catch (Exception e) {
+return null
+}
+}
+Object edWhatIfValue(Object v, String kind) {
+if (v == null) return null
+if (kind == 'number') {
+if (!(v instanceof Number || v instanceof String)) return null
+String t = v instanceof BigDecimal ? ((BigDecimal) v).toPlainString() : v.toString().trim()
+if (t.length() > 24 || !(t ==~ /-?\d{1,13}(\.\d{1,6})?/)) return null
+try { return new BigDecimal(t) } catch (Exception e) { return null }
+}
+if (kind == 'boolean') {
+if (v instanceof Boolean) return v
+String b = v.toString().trim().toLowerCase()
+return b == 'true' ? true : b == 'false' ? false : null
+}
+if (!(v instanceof String || v instanceof Number || v instanceof Boolean)) return null
+String t = v.toString()
+return t.isEmpty() || t.length() > EDITOR_WHATIF_MAX_TEXT ? null : t
+}
+String edWhatIfVarKind(Object type) {
+String t = (type ?: '').toString().toLowerCase()
+if (t in ['number', 'integer', 'decimal', 'bigdecimal']) return 'number'
+if (t == 'boolean') return 'boolean'
+return 'text'
+}
+Map editorWhatIf(Map rule, Map inv, Map opts, Object raw) {
+if (!(raw instanceof Map) || inv == null) return null
+Map w = raw
+long now = (opts?.now ?: 0L) as long
+String zone = (opts?.zone ?: 'UTC') as String
+Map reads = editorWhatIfReads(rule)
+List used = []
+int taken = 0
+Long at = w.at == null ? null : editorWhatIfTime(w.at, now, zone)
+if (at != null) used << 'at'
+long when = at != null ? (long) at : now
+String mode = null
+if (reads.mode && w.mode instanceof String && ((String) w.mode).length() <= 100) {
+Collection modes = inv.modes instanceof Collection ? (Collection) inv.modes : []
+if (modes.isEmpty() || modes.contains(w.mode)) { mode = (String) w.mode; used << 'mode' }
+}
+Map devValues = [:]
+Map invDevices = (inv.devices ?: [:])
+if (w.devices instanceof List) {
+((List) w.devices).each { Object o ->
+if (!(o instanceof Map) || taken >= EDITOR_WHATIF_MAX_VALUES) return
+Object id = ((Map) o).device, a = ((Map) o).attribute, v = ((Map) o).value
+if (!(id instanceof String) || !(a instanceof String) || !(invDevices.get(id) instanceof Map)) return
+if (!((Set) reads.devices).contains("${id}|${a}".toString())) return
+Map st = ((Map) (((Map) invDevices.get(id)).currentStates ?: [:])).get(a)
+Object now0 = st?.value
+boolean numeric = now0 instanceof Number || (v instanceof Number && now0 == null)
+Object val = edWhatIfValue(v, numeric ? 'number' : 'text')
+if (val == null) return
+Map row = devValues.get(id)
+if (row == null) { row = [:]; devValues.put(id, row) }
+if (row.containsKey(a)) return
+row.put(a, val)
+used << "device:${id}:${a}".toString()
+taken++
+}
+}
+Map varValues = [:]
+if (w.variables instanceof List) {
+((List) w.variables).each { Object o ->
+if (!(o instanceof Map) || taken >= EDITOR_WHATIF_MAX_VALUES) return
+Object id = ((Map) o).variable, v = ((Map) o).value
+Map ref = id instanceof String ? ((Map) reads.variables).get(id) : null
+String vid = ref == null ? null : coreVarId(rule.id, id as String)
+if (ref == null || varValues.containsKey(vid)) return
+Object type = ref.scope == 'hub' ? (((Map) ((Map) (inv.variables ?: [:])).get(id))?.type ?: ref.type) : ref.type
+Object val = edWhatIfValue(v, id == PRIVATE_BOOLEAN_ID ? 'boolean' : edWhatIfVarKind(type))
+if (val == null) return
+varValues.put(vid, val)
+used << "variable:${id}".toString()
+taken++
+}
+}
+Map checks = [:]
+if (w.checks instanceof List) {
+((List) w.checks).each { Object o ->
+if (!(o instanceof Map) || taken >= EDITOR_WHATIF_MAX_VALUES) return
+Object path = ((Map) o).path, v = ((Map) o).value
+Map node = path instanceof String ? editorWhatIfCheckAt(rule, (String) path) : null
+if (node == null || !(v instanceof Boolean)) return
+String key = jsonCanonicalise(node)
+if (checks.containsKey(key)) return
+checks.put(key, v ? LOGIC_TRUE : LOGIC_FALSE)
+used << "check:${path}".toString()
+taken++
+}
+}
+if (used.isEmpty()) return null
+Map inv2 = new LinkedHashMap(inv)
+Map devs2 = new LinkedHashMap(invDevices)
+invDevices.each { Object id, Object d ->
+if (!(d instanceof Map) || (at == null && !devValues.containsKey(id))) return
+Map dev = new LinkedHashMap((Map) d)
+Map states = new LinkedHashMap((Map) (dev.currentStates ?: [:]))
+if (at != null) {
+new ArrayList(states.keySet()).each { Object k ->
+Object st = states.get(k)
+if (st instanceof Map && ((Map) st).ts instanceof Number && (((Map) st).ts as long) >= when) {
+states.put(k, new LinkedHashMap((Map) st) + [ts: when - 1000L])
+}
+}
+}
+((Map) (devValues.get(id) ?: [:])).each { Object a, Object v ->
+Map st = states.get(a)
+long ts = st?.ts instanceof Number ? (st.ts as long) : when - 1000L
+states.put(a, [value: v, ts: Math.min(ts, when - 1000L)])
+}
+dev.currentStates = states
+devs2.put(id, dev)
+}
+inv2.devices = devs2
+if (mode != null) inv2.currentMode = mode
+if (varValues) inv2.whatIfVariables = varValues
+if (checks) inv2.whatIfChecks = checks
+Map opts2 = new LinkedHashMap((Map) (opts ?: [:]))
+opts2.now = when
+return [inv: inv2, opts: opts2, used: used, at: at]
+}
+Map editorWhatIfCheck(Map rule, Map v, List rendering, String renderProblem, String ruleHash, Map whatIf) {
+Map inv = whatIf.inv
+Map opts = whatIf.opts
+List simulation = []
+Map coverage = null
+String note
+boolean ok = vActivatable(v) && renderProblem == null
+if (ok) {
+try {
+Map p = proposeEvaluate(rule, editorRequirements(rule), inv, null,
+new LinkedHashMap(opts) + proposeCheckOptions(opts) +
+[request: 'What if, in the editor', source: 'editor', validation: v, rendering: rendering, ruleHash: ruleHash])
+simulation = ((List) p.simulation).collect { Object o ->
+if (!(o instanceof Map) || !(((Map) o).gateNote instanceof String)) return o
+Map sc = new LinkedHashMap((Map) o)
+sc.gateNote = ((String) sc.gateNote).replace(' right now', '').replace(' at this moment', '')
+.replace('from what the hub reports', 'from these values')
+sc
+}
+coverage = p.coverage
+note = 'Synthetic scenarios, one per trigger, with your values in place of now. Nothing was sent to any device.'
+} catch (Exception e) {
+note = 'Not simulated: the hub could not run these values.'
+}
+} else {
+note = 'Not simulated, because the rule does not pass validation yet.'
+}
+Map body = [
+ok : true,
+checkedBy : 'editor',
+label : EDITOR_CHECK_LABEL,
+effects : EDITOR_EFFECTS,
+whatIf : [used: whatIf.used, at: whatIf.at],
+validation : [activatable: vActivatable(v), complete: v.complete, incompleteReason: v.incompleteReason],
+simulation : simulation,
+simulationNote: note,
+coverage : coverage,
+ruleHash : ruleHash,
+]
+return [status: 200, body: body, receiptable: false]
 }
 List editorRenderingNow(List rendering, Map rule, Map inv, Map opts) {
 if (!rendering || renderNowContext(inv, opts) == null) return null
@@ -10028,7 +10446,7 @@ int toChoose = ((List) imported.resolution).count { Map row -> row.status != BIN
 return [status: 200, body: [ok: true, rules: imported.rules, resolution: imported.resolution, summary: summary,
 toConfirm: toConfirm, toChoose: toChoose]]
 }
-@Field static final String CHECKER_BUILD = '0748aa19eea17d84'
+@Field static final String CHECKER_BUILD = 'e83a5e33d76c8c5f'
 Map checkerDispatch(Map req) {
 String op = req?.op as String
 switch (op) {
